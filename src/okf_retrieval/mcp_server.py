@@ -1,6 +1,7 @@
 """Local stdio MCP access to authorized Mneme OKF 0.3 memory bundles."""
 
 import argparse
+import asyncio
 import os
 import tomllib
 from dataclasses import dataclass
@@ -157,7 +158,7 @@ def _validate_bundle(root: Path) -> Path:
 
 def make_server(root: Path | None = None, *, writable: bool = False):
     from mcp.server.fastmcp import Context, FastMCP
-    from mcp.types import ToolAnnotations
+    from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
 
     from .okf03 import uri
 
@@ -165,12 +166,18 @@ def make_server(root: Path | None = None, *, writable: bool = False):
     server = FastMCP("mneme")
     read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
     recovered_roots: set[Path] = set()
+    roots_capability = ClientCapabilities(roots=RootsCapability())
 
     async def active_root(ctx: Context | None, vault: str | None = None) -> ResolvedRoot:
         mcp_roots: list[Path] | None = None
-        if fixed_root is None and not vault and ctx is not None:
+        if (
+            fixed_root is None
+            and not vault
+            and ctx is not None
+            and ctx.session.check_client_capability(roots_capability)
+        ):
             try:
-                res = await ctx.session.list_roots()
+                res = await asyncio.wait_for(ctx.session.list_roots(), timeout=2.0)
                 paths = [_file_uri_to_path(str(r.uri)) for r in getattr(res, "roots", [])]
                 mcp_roots = [p for p in paths if p is not None]
             except Exception:

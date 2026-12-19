@@ -15,8 +15,8 @@
 - 清理 `.okf/` 前先停服务，且保留 `.mneme-pending.json`。需要脱离 MCP 手工校验或同步压缩索引时，设置 `BUNDLE` 为记忆包绝对路径并运行：
 
 ```bash
-projects/okf-retrieval/.venv/bin/wiki-retrieval validate --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --format json
-projects/okf-retrieval/.venv/bin/wiki-retrieval sync --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}"
+wiki-retrieval validate --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --format json
+wiki-retrieval sync --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}"
 ```
 
 ## 持久原件引用
