@@ -1,0 +1,7 @@
+{
+  "name": "mneme",
+  "version": "0.1.0",
+  "description": "OKF 0.3 personal memory MCP server and skills (using-mneme, periodic-review) for Antigravity and Codex.",
+  "author": "Shaokun Tang",
+  "license": "MIT"
+}

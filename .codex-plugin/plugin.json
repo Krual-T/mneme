@@ -1,0 +1,34 @@
+{
+  "name": "mneme",
+  "version": "0.1.0",
+  "description": "OKF 0.3 personal memory MCP server and skills for Codex and Antigravity.",
+  "author": {
+    "name": "Shaokun Tang"
+  },
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "mneme",
+    "okf",
+    "knowledge-base",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Mneme Memory",
+    "shortDescription": "Deterministic personal memory MCP and skills",
+    "longDescription": "Read, search, backlink, and safely update OKF 0.3 Markdown memory bundles via local stdio MCP, with zero-config XDG defaults and user-level config overrides.",
+    "developerName": "Shaokun Tang",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Search my memory for recent decisions",
+      "Save today's progress to episodic memory"
+    ],
+    "brandColor": "#059669",
+    "screenshots": []
+  }
+}

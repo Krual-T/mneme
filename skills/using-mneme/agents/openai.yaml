@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mneme 记忆"
+  short_description: "跨会话检索、读取与更新本地 OKF 0.3 长期记忆"
+  default_prompt: "使用 $using-mneme，检索相关长期记忆并结合当前新情况继续推进。"

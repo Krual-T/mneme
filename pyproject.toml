@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wiki-retrieval"
+version = "0.1.0"
+description = "Profile-independent deterministic retrieval for OKF Markdown Wikis"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0.2",
+    "markdown-it-py>=3,<5",
+    "ruamel.yaml>=0.18,<0.20",
+]
+
+[project.scripts]
+wiki-retrieval = "okf_retrieval.cli:main"
+mneme-mcp = "okf_retrieval.mcp_server:main"
+mneme-context = "okf_retrieval.context:main"
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/okf_retrieval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
