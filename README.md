@@ -24,7 +24,7 @@ Add to `~/.codex/config.toml` (or load this directory as a Codex plugin):
 ```toml
 [mcp_servers.mneme]
 command = "mneme-mcp"
-args = ["--writable"]
+args = []
 ```
 
 ## Memory Bundle Resolution (Zero-Config + Multi-Project)
@@ -49,13 +49,15 @@ personal = "/path/to/your/personal/memory"
 work = "/path/to/your/work/memory"
 ```
 
-## MCP Tools
+## MCP Tools (Read-Only Retrieval & Validation)
 
-- `mneme_info(vault=null)`: inspect the active bundle path, resolution source, writable flag, and configured vaults.
-- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`: search `semantic/` and `episodic/` (or `archive/`).
-- `mneme_read_page(path, level="l2", vault=null)`: read a page (`l0` frontmatter, `l1` outline, `l2` full text) with its SHA-256 `revision`.
+`mneme-mcp` focuses purely on fast deterministic discovery, reading, backlinks, and OKF 0.3 validation. Writing or editing memory pages uses your host harness's native file tools directly on the returned `file_path`; the derived `.okf/` index auto-syncs incrementally on the next search or backlinks query.
+
+- `mneme_info(vault=null)`: inspect the active bundle root path, resolution source, and configured vaults.
+- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`: search `semantic/` and `episodic/` (or `archive/`), returning both bundle URIs and real `file_path` paths.
+- `mneme_read_page(path, level="l2", vault=null)`: read a page (`l0` frontmatter, `l1` outline, `l2` full text) with its SHA-256 `revision` and real `file_path`.
 - `mneme_backlinks(path, vault=null)`: list incoming references across the bundle.
-- `mneme_save_pages(edits, vault=null)` *(requires `--writable`)*: atomic batch create/update with optimistic revision checks and crash recovery.
+- `mneme_validate(vault=null)`: validate OKF 0.3 frontmatter, links, and structure across the bundle.
 
 ## Development & Tests
 

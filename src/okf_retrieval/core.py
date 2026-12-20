@@ -859,8 +859,6 @@ def bundle_lock(root: Path, timeout: float = 10, *, recovering: bool = False):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("bundle is busy")
                 time.sleep(0.05)
-        if not recovering and (root / ".mneme-pending.json").exists():
-            raise ValueError("interrupted batch: restart the authorized writable server to recover")
         yield
 
 
@@ -1335,8 +1333,6 @@ def _get_locked(root: Path, requested: str, level: str) -> dict[str, Any]:
     stat = path.stat()
     source = SourceFile(path, path.relative_to(root).as_posix(), stat.st_mtime_ns, stat.st_size)
     document = load_document(source, load_config(root))
-    if document.trust:
-        from .changes import revision
 
     content = {"l0": document.l0, "l1": document.l1, "l2": document.raw}[level]
     return {
@@ -1345,8 +1341,8 @@ def _get_locked(root: Path, requested: str, level: str) -> dict[str, Any]:
         "level": level,
         "semantic": None,
         "content": content,
-        **({"revision": revision(document.raw), "status": document.status, "trust": document.trust,
-            "stale": is_stale(document.stale_after, v03=True)} if document.trust else {}),
+        **({"revision": hashlib.sha256(document.raw.encode()).hexdigest(), "status": document.status,
+            "trust": document.trust, "stale": is_stale(document.stale_after, v03=True)} if document.trust else {}),
     }
 
 

@@ -156,7 +156,7 @@ def _validate_bundle(root: Path) -> Path:
     return root
 
 
-def make_server(root: Path | None = None, *, writable: bool = False):
+def make_server(root: Path | None = None):
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
 
@@ -165,7 +165,6 @@ def make_server(root: Path | None = None, *, writable: bool = False):
     fixed_root = _validate_bundle(root) if root is not None else None
     server = FastMCP("mneme")
     read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-    recovered_roots: set[Path] = set()
     roots_capability = ClientCapabilities(roots=RootsCapability())
 
     async def active_root(ctx: Context | None, vault: str | None = None) -> ResolvedRoot:
@@ -188,14 +187,13 @@ def make_server(root: Path | None = None, *, writable: bool = False):
 
     @server.tool(annotations=read_only)
     async def mneme_info(ctx: Context | None = None, vault: str | None = None) -> dict[str, Any]:
-        """Inspect the active Mneme memory bundle path, resolution source, writable flag, and configured vaults."""
+        """Inspect the active Mneme memory bundle root path, resolution source, and configured vaults."""
         info = await active_root(ctx, vault=vault)
         cfg = load_user_config()
         return {
             "root": str(info.path),
             "source": info.source,
             "vault": info.vault,
-            "writable": writable,
             "configured_vaults": sorted(cfg.vaults.keys()),
         }
 
@@ -208,7 +206,7 @@ def make_server(root: Path | None = None, *, writable: bool = False):
         vault: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Search current memories. Use include_draft for duplicate checks and archive for past evidence."""
+        """Search current memories. Returns bundle URIs and real file_path values for direct reading or editing."""
         target = (await active_root(ctx, vault=vault)).path
         if not query.strip() or not 1 <= limit <= 20:
             raise ValueError("provide a search term and a limit from 1 to 20")
@@ -224,7 +222,14 @@ def make_server(root: Path | None = None, *, writable: bool = False):
             include_draft=history or include_draft,
         )
         fields = ("title", "description", "type", "status", "governance", "matched")
-        hits = [dict({key: hit[key] for key in fields}, path=uri(hit["path"])) for hit in result["results"]]
+        hits = [
+            dict(
+                {key: hit[key] for key in fields},
+                path=uri(hit["path"]),
+                file_path=str((target / hit["path"]).resolve()),
+            )
+            for hit in result["results"]
+        ]
         return {"results": hits, "warnings": result["warnings"]}
 
     @server.tool(annotations=read_only)
@@ -234,10 +239,12 @@ def make_server(root: Path | None = None, *, writable: bool = False):
         vault: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Use a bundle path starting with /, e.g. /semantic/entities/you.md. Includes historical evidence. l2 returns the original page."""
+        """Read a memory page by bundle path starting with /, e.g. /semantic/entities/you.md. Also returns file_path for direct native editing."""
         target = (await active_root(ctx, vault=vault)).path
         result = core.get_document(target, path, level)
-        result["path"] = uri(result["path"])
+        rel = result["path"]
+        result["path"] = uri(rel)
+        result["file_path"] = str((target / rel).resolve())
         return result
 
     @server.tool(annotations=read_only)
@@ -250,25 +257,14 @@ def make_server(root: Path | None = None, *, writable: bool = False):
         target = (await active_root(ctx, vault=vault)).path
         return core.backlinks(target, path)
 
-    if writable:
-        from . import changes
-
-        if fixed_root is not None:
-            changes.recover(fixed_root)
-            recovered_roots.add(fixed_root)
-
-        @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-        async def mneme_save_pages(
-            edits: list[changes.PageEdit],
-            vault: str | None = None,
-            ctx: Context | None = None,
-        ) -> dict[str, Any]:
-            """Save complete pages together. Every path must start with /, e.g. /episodic/2026/12/15.md. Use the mneme_read_page revision as expected, null to create."""
-            target = (await active_root(ctx, vault=vault)).path
-            if target not in recovered_roots:
-                changes.recover(target)
-                recovered_roots.add(target)
-            return changes.save_pages(target, edits)
+    @server.tool(annotations=read_only)
+    async def mneme_validate(
+        vault: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Validate OKF 0.3 frontmatter, links, and bundle structure after editing Markdown memory files."""
+        target = (await active_root(ctx, vault=vault)).path
+        return core.validate_wiki(target)
 
     return server
 
@@ -276,11 +272,12 @@ def make_server(root: Path | None = None, *, writable: bool = False):
 def main() -> None:
     parser = argparse.ArgumentParser(prog="mneme-mcp")
     parser.add_argument("--root", type=Path, default=None, help="optional explicit path of one authorized OKF 0.3 bundle")
-    parser.add_argument("--writable", action="store_true", help="enable reviewed batch edits and recovery")
+    # Deprecated no-op kept for backward compatibility with older client configs; edits use native harness file tools.
+    parser.add_argument("--writable", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         fixed = args.root.expanduser().resolve(strict=True) if args.root is not None else None
-        server = make_server(fixed, writable=args.writable)
+        server = make_server(fixed)
     except ModuleNotFoundError as exc:
         parser.error(f"{exc}. Install wiki-retrieval[mcp] or use uv run --extra mcp")
     except (OSError, ValueError) as exc:

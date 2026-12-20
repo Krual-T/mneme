@@ -2,9 +2,7 @@
   "mcpServers": {
     "mneme": {
       "command": "mneme-mcp",
-      "args": [
-        "--writable"
-      ]
+      "args": []
     }
   }
 }

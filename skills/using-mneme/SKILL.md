@@ -15,13 +15,13 @@ Mneme 是基于 OKF 0.3 的本地 Markdown 长期记忆系统，记忆包分层�
 
 ## 工具怎么用
 
-日常读写优先用 Mneme MCP（所有 `path` 从包根 `/` 起，如 `/semantic/entities/you.md`）：
+检索与校验优先用 Mneme MCP（所有 `path` 从包根 `/` 起，如 `/semantic/entities/you.md`），写入和编辑直接用宿主原生文件工具改返回的 `file_path`（`.okf/` 索引会在下次检索时自动增量同步）：
 
-- `mneme_info()`：查看当前生效的记忆库路径、来源、是否可写及已配置的命名记忆库（`vaults`）。
-- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`：检索 `semantic` 与 `episodic`；查重或认人传 `include_draft=true`，查已归档传 `scope="archive"`。
-- `mneme_read_page(path, level="l2", vault=null)`：读全文与 SHA-256 版本号 `revision`（`l0` 仅页头、`l1` 提纲）；遇到 `deprecated` 页顺 `superseded_by` 读新页。
+- `mneme_info(vault=null)`：查看当前生效的记忆库根路径 `root`、解析来源及已配置的命名记忆库（`vaults`）。
+- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`：检索 `semantic` 与 `episodic` 并返回真实 `file_path`；查重或认人传 `include_draft=true`，查已归档传 `scope="archive"`。
+- `mneme_read_page(path, level="l2", vault=null)`：读全文与真实 `file_path`（`l0` 仅页头、`l1` 提纲）；遇到 `deprecated` 页顺 `superseded_by` 读新页。
 - `mneme_backlinks(path, vault=null)`：改名、拆页或停用前查入链。
-- `mneme_save_pages(edits, vault=null)`：在同一批提交相关经历、长期页和受影响的入链/入口更新，每项传完整 `content` 与上次读到的 `revision`（新建传 `null`）。服务不可用时，按 [读写与本地核查](references/local.md) 直接读写文件并用 `wiki-retrieval` 校验同步。
+- `mneme_validate(vault=null)`：修改或新建 Markdown 页面后校验 OKF 0.3 页头、链接与结构完整性。细节见 [读写与本地核查](references/local.md)。
 
 ## 每次协作的四步动作
 

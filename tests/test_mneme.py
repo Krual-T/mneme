@@ -122,12 +122,13 @@ class MnemeTest(unittest.TestCase):
                 result = await session.list_tools()
                 self.assertEqual(
                     {tool.name for tool in result.tools},
-                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks"},
+                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_validate"},
                 )
                 self.assertTrue(all(tool.annotations.readOnlyHint for tool in result.tools))
                 q = await session.call_tool("mneme_search", {"query": "南网环境"})
                 hits = q.structuredContent["results"]
                 self.assertEqual([h["title"] for h in hits], ["南网环境", "会议"])
+                self.assertEqual(Path(hits[0]["file_path"]), (self.root / "semantic/南网 环境.md").resolve())
                 q = await session.call_tool("mneme_search", {"query": "南网环境", "scope": "semantic"})
                 self.assertEqual(q.structuredContent["results"], hits[:1])
                 drafts = await session.call_tool("mneme_search", {"query": "南网环境", "include_draft": True})
@@ -135,102 +136,47 @@ class MnemeTest(unittest.TestCase):
                 args = {"path": hits[0]["path"]}
                 text = await session.call_tool("mneme_read_page", args)
                 self.assertIn("title: 南网环境", text.structuredContent["content"])
+                self.assertEqual(Path(text.structuredContent["file_path"]), (self.root / "semantic/南网 环境.md").resolve())
                 refs = await session.call_tool("mneme_backlinks", args)
                 self.assertEqual(len(refs.structuredContent["links"]), 2)
+                validation = await session.call_tool("mneme_validate", {})
+                self.assertTrue(validation.structuredContent["valid"])
                 bad = await session.call_tool("mneme_read_page", {"path": "/%2e%2e/unknown.md"})
                 self.assertTrue(bad.isError)
                 old = await session.call_tool("mneme_search", {"query": "南网环境", "scope": "archive"})
                 self.assertEqual(old.structuredContent["results"][0]["path"], "/archive/old.md")
         asyncio.run(run())
 
-    def test_move_with_reviewed_references(self):
-        from okf_retrieval.changes import PageEdit, save_pages
-        old = "/semantic/南网%20环境.md"
-        new = "/semantic/target.md"
-        page = core.get_document(self.root, old, "l2")
-        meeting = core.get_document(self.root, "/episodic/meeting.md", "l2")
-        edits = [
-            PageEdit(new, "---\ntype: Note\ntitle: 南网环境\ndescription: 目标\n---\n## 配置\n", None),
-            PageEdit(old, f"---\ntype: Note\ntitle: 南网环境\ndescription: 已迁\nstatus: deprecated\nsuperseded_by: {new}\n---\n", page["revision"]),
-            PageEdit("/episodic/meeting.md",
-                     meeting["content"].replace("title: 会议", "title: 会议\ndescription: 核实环境")
-                     .replace(old, new, 2), meeting["revision"]),
-        ]
-        self.assertEqual(len(save_pages(self.root, edits)["saved"]), 3)
-        self.assertEqual(save_pages(self.root, edits)["saved"], [])
-        self.assertEqual(core.backlinks(self.root, old)["links"], [])
-        self.assertEqual([i["fragment"] for i in core.backlinks(self.root, new)["links"]], ["配置", "", ""])
-        self.assertEqual(core.get_document(self.root, old, "l2")["status"], "deprecated")
-        self.assertIn("[示例](" + old, core.get_document(self.root, "/episodic/meeting.md", "l2")["content"])
-
-    def test_interrupted_batch_recovery_and_external_conflict(self):
-        from okf_retrieval import changes
-        content = "---\ntype: Project\ntitle: 计划\ndescription: 进展\n---\n"
-        first = self.page("semantic/task.md", "任务")
-        original = first.read_text()
-        edits = [changes.PageEdit("/semantic/task.md", content, changes.revision(original)),
-                 changes.PageEdit("/semantic/more.md", content, None)]
-        replace = changes._replace
-
-        def stop(path, text):
-            if path.name == "more.md":
-                raise SystemExit
-            replace(path, text)
-        with patch.object(changes, "_replace", side_effect=stop), self.assertRaises(SystemExit):
-            changes.save_pages(self.root, edits)
-        with self.assertRaisesRegex(ValueError, "interrupted"):
-            core.query_index(self.root, "计划")
-        first.write_text(original + "other session\n")
-        with self.assertRaisesRegex(ValueError, "external edits"):
-            changes.recover(self.root)
-        self.assertEqual(first.read_text(), original + "other session\n")
-        first.write_text(content)
-        changes.recover(self.root)
-        self.assertEqual(first.read_text(), original)
-        self.assertEqual(len(changes.save_pages(self.root, edits)["saved"]), 2)
-
-    def test_concurrent_versions(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from okf_retrieval.changes import PageEdit, save_pages
-        page = "/semantic/plan.md"
-        content = "---\ntype: Note\ntitle: 明日计划\ndescription: 讨论\n---\n"
-        save_pages(self.root, [PageEdit(page, content, None)])
-        rev = core.get_document(self.root, page, "l2")["revision"]
-        with ThreadPoolExecutor(2) as pool:
-            jobs = [pool.submit(save_pages, self.root, [PageEdit(page, content + day, rev)]) for day in ("周三", "周五")]
-        self.assertEqual(sum(not job.exception() for job in jobs), 1)
-        self.assertIn("version conflict", str(next(job.exception() for job in jobs if job.exception())))
-
     @unittest.skipUnless(importlib.util.find_spec("mcp"), "install mcp extra for stdio test")
-    def test_writable_server_and_second_session(self):
+    def test_deprecated_writable_flag_and_direct_file_edits(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
         async def run():
-            args = ["-m", "okf_retrieval.mcp_server", "--root", str(self.root)]
-            a = StdioServerParameters(command=sys.executable, args=args + ["--writable"])
-            b = StdioServerParameters(command=sys.executable, args=args)
-            async with (stdio_client(a) as writer, ClientSession(*writer) as first,
-                        stdio_client(b) as reader, ClientSession(*reader) as second):
-                await first.initialize()
-                await second.initialize()
-                tools = await first.list_tools()
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "okf_retrieval.mcp_server", "--root", str(self.root), "--writable"],
+            )
+            async with stdio_client(params) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                tools = await session.list_tools()
                 self.assertEqual(
                     {tool.name for tool in tools.tools},
-                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_save_pages"},
+                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_validate"},
                 )
-                path = "/semantic/meeting.md"
-                edit = dict(path=path, expected=None, content="---\ntype: Meeting\ntitle: 答辩安排\ndescription: 周三\n---\n")
-                result = await first.call_tool("mneme_save_pages", {"edits": [edit]})
-                self.assertFalse(result.isError, result.content)
-                data = await second.call_tool("mneme_read_page", {"path": path})
-                edit["content"] = edit["content"].replace("周三", "周五")
-                conflict = await first.call_tool("mneme_save_pages", {"edits": [edit]})
-                self.assertTrue(conflict.isError)
-                edit["expected"] = data.structuredContent["revision"]
-                result = await first.call_tool("mneme_save_pages", {"edits": [edit]})
-                self.assertFalse(result.isError, result.content)
-                data = await second.call_tool("mneme_search", {"query": "答辩安排"})
-                self.assertEqual(data.structuredContent["results"][0]["description"], "周五")
+                info = await session.call_tool("mneme_info", {})
+                self.assertEqual(Path(info.structuredContent["root"]), self.root)
+                self.assertNotIn("writable", info.structuredContent)
+                # Direct native file edit is immediately indexed on next search and checked by mneme_validate.
+                meeting = self.root / "semantic/meeting.md"
+                meeting.write_text("---\ntype: Meeting\ntitle: 答辩安排\ndescription: 周三\n---\n", encoding="utf-8")
+                found = await session.call_tool("mneme_search", {"query": "答辩安排"})
+                self.assertEqual(found.structuredContent["results"][0]["description"], "周三")
+                self.assertEqual(Path(found.structuredContent["results"][0]["file_path"]), meeting.resolve())
+                meeting.write_text("---\ntype: Meeting\ntitle: 答辩安排\ndescription: 周五\n---\n", encoding="utf-8")
+                found2 = await session.call_tool("mneme_search", {"query": "答辩安排"})
+                self.assertEqual(found2.structuredContent["results"][0]["description"], "周五")
+                validation = await session.call_tool("mneme_validate", {})
+                self.assertTrue(validation.structuredContent["valid"])
         asyncio.run(run())
 
     def test_03_compatible_metadata(self):
@@ -263,33 +209,6 @@ stale_after: '2026-04-12T08:00:00'
         self.assertEqual({link["location"] for link in incoming},
                          {"computation", "executor.resource", "attester.resource", "body:1"})
         self.assertEqual({link["fragment"] for link in incoming}, {"", "一"})
-
-    def test_write_boundaries_and_rollback(self):
-        from okf_retrieval import changes
-        doc = "---\r\ntype: Project\r\ntitle: 模拟\r\ndescription: 已读\r\n---\r\n"
-        path = "/semantic/saved.md"
-        for name in ("/index.md", "/semantic/%2e%2e/%2e%2e/test.md", "/log.md",
-                     "/semantic/.env.md", "file:///tmp/test.md", "/foo.md#x"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                changes.save_pages(self.root, [changes.PageEdit(name, doc, None)])
-        before = core._sync_locked
-        calls = 0
-
-        def fail_once(root):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise OSError("simulated failure")
-            return before(root)
-
-        with patch.object(core, "_sync_locked", side_effect=fail_once), self.assertRaises(OSError):
-            changes.save_pages(self.root, [changes.PageEdit(path, doc, None)])
-        self.assertFalse((self.root / path[1:]).exists())
-        self.assertFalse((self.root / changes.PENDING).exists())
-        changes.save_pages(self.root, [changes.PageEdit(path, doc, None)])
-        data = core.get_document(self.root, path, "l2")
-        self.assertEqual(data["revision"], changes.revision(doc))
-        self.assertEqual(data["content"], doc)
 
     @unittest.skipUnless(importlib.util.find_spec("mcp"), "install mcp extra for server")
     def test_server_root_must_be_canonical_and_03(self):
