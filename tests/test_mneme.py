@@ -108,75 +108,100 @@ class MnemeTest(unittest.TestCase):
         self.assertEqual(core.sync_index(self.root)["changed"], 1)
 
     @unittest.skipUnless(importlib.util.find_spec("mcp"), "install the mcp extra to test the stdio server")
-    def test_real_mcp_session(self):
+    def test_v2_mcp_session_and_contract(self):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
+
         self.page("archive/old.md", "南网环境")
         self.page("semantic/draft.md", "南网环境", "status: draft\n")
         self.page("semantic/stale.md", "南网环境", "stale_after: 2020-01-01\n")
+        self.page(
+            "semantic/sections.md",
+            "章节页",
+            "generated: {by: bot, at: '2026-12-20T08:00:00+08:00'}\n",
+            "# 第一节\n正文第一行\n## 子节\n子节内容\n# 第二节\n正文第二行\n",
+        )
+        self.page("semantic/old-time.md", "旧记录", "generated: {by: bot, at: '2026-12-10T08:00:00+08:00'}\n")
+
         async def run():
             params = StdioServerParameters(command=sys.executable, args=[
                 "-m", "okf_retrieval.mcp_server", "--root", str(self.root)])
             async with stdio_client(params) as streams, ClientSession(*streams) as session:
                 await session.initialize()
-                result = await session.list_tools()
-                self.assertEqual(
-                    {tool.name for tool in result.tools},
-                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_validate"},
-                )
-                self.assertTrue(all(tool.annotations.readOnlyHint for tool in result.tools))
-                q = await session.call_tool("mneme_search", {"query": "南网环境"})
-                hits = q.structuredContent["results"]
-                self.assertEqual([h["title"] for h in hits], ["南网环境", "会议"])
-                self.assertEqual(Path(hits[0]["file_path"]), (self.root / "semantic/南网 环境.md").resolve())
-                q = await session.call_tool("mneme_search", {"query": "南网环境", "scope": "semantic"})
-                self.assertEqual(q.structuredContent["results"], hits[:1])
-                drafts = await session.call_tool("mneme_search", {"query": "南网环境", "include_draft": True})
-                self.assertIn("draft", [r["status"] for r in drafts.structuredContent["results"]])
-                args = {"path": hits[0]["path"]}
-                text = await session.call_tool("mneme_read_page", args)
-                self.assertIn("title: 南网环境", text.structuredContent["content"])
-                self.assertEqual(Path(text.structuredContent["file_path"]), (self.root / "semantic/南网 环境.md").resolve())
-                refs = await session.call_tool("mneme_backlinks", args)
-                self.assertEqual(len(refs.structuredContent["links"]), 2)
-                validation = await session.call_tool("mneme_validate", {})
-                self.assertTrue(validation.structuredContent["valid"])
-                bad = await session.call_tool("mneme_read_page", {"path": "/%2e%2e/unknown.md"})
-                self.assertTrue(bad.isError)
-                old = await session.call_tool("mneme_search", {"query": "南网环境", "scope": "archive"})
-                self.assertEqual(old.structuredContent["results"][0]["path"], "/archive/old.md")
-        asyncio.run(run())
-
-    @unittest.skipUnless(importlib.util.find_spec("mcp"), "install mcp extra for stdio test")
-    def test_deprecated_writable_flag_and_direct_file_edits(self):
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-        async def run():
-            params = StdioServerParameters(
-                command=sys.executable,
-                args=["-m", "okf_retrieval.mcp_server", "--root", str(self.root), "--writable"],
-            )
-            async with stdio_client(params) as streams, ClientSession(*streams) as session:
-                await session.initialize()
                 tools = await session.list_tools()
                 self.assertEqual(
                     {tool.name for tool in tools.tools},
-                    {"mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_validate"},
+                    {"mneme_info", "mneme_query", "mneme_read", "mneme_graph", "mneme_validate"},
                 )
-                info = await session.call_tool("mneme_info", {})
-                self.assertEqual(Path(info.structuredContent["root"]), self.root)
-                self.assertNotIn("writable", info.structuredContent)
-                # Direct native file edit is immediately indexed on next search and checked by mneme_validate.
-                meeting = self.root / "semantic/meeting.md"
-                meeting.write_text("---\ntype: Meeting\ntitle: 答辩安排\ndescription: 周三\n---\n", encoding="utf-8")
-                found = await session.call_tool("mneme_search", {"query": "答辩安排"})
-                self.assertEqual(found.structuredContent["results"][0]["description"], "周三")
-                self.assertEqual(Path(found.structuredContent["results"][0]["file_path"]), meeting.resolve())
-                meeting.write_text("---\ntype: Meeting\ntitle: 答辩安排\ndescription: 周五\n---\n", encoding="utf-8")
-                found2 = await session.call_tool("mneme_search", {"query": "答辩安排"})
-                self.assertEqual(found2.structuredContent["results"][0]["description"], "周五")
+                for tool in tools.tools:
+                    self.assertTrue(tool.annotations.readOnlyHint)
+                    self.assertFalse(tool.annotations.destructiveHint)
+                    self.assertTrue(tool.annotations.idempotentHint)
+                    self.assertFalse(tool.annotations.openWorldHint)
+
+                query = await session.call_tool("mneme_query", {
+                    "query": "南网环境", "include_file_path": True,
+                })
+                items = query.structuredContent["items"]
+                self.assertEqual([item["title"] for item in items[:2]], ["南网环境", "会议"])
+                self.assertIn("file_path", items[0])
+                self.assertNotIn("governance", items[0])
+                self.assertNotIn("matched", items[0])
+                self.assertNotIn("results", query.structuredContent)
+
+                recent = await session.call_tool("mneme_query", {
+                    "scope": "all", "since": "7d", "limit": 20,
+                })
+                self.assertIn("total_matched", recent.structuredContent)
+                self.assertFalse(recent.structuredContent["truncated"])
+                recent_items = recent.structuredContent["items"]
+                self.assertEqual(
+                    [item["updated_at"] for item in recent_items],
+                    sorted((item["updated_at"] for item in recent_items), reverse=True),
+                )
+                self.assertNotIn("/semantic/old-time.md", [item["path"] for item in recent_items])
+                self.assertNotIn("file_path", recent_items[0])
+
+                old_window = await session.call_tool("mneme_query", {
+                    "since": "2026-12-01", "until": "2026-12-15", "limit": 20,
+                })
+                self.assertEqual([item["title"] for item in old_window.structuredContent["items"]], ["旧记录"])
+
+                read = await session.call_tool("mneme_read", {
+                    "paths": ["/semantic/sections.md", "/semantic/南网%20环境.md"],
+                    "mode": "outline",
+                })
+                self.assertEqual(len(read.structuredContent["pages"]), 2)
+                headings = read.structuredContent["pages"][0]["headings"]
+                self.assertEqual([heading["title"] for heading in headings], ["第一节", "子节", "第二节"])
+                self.assertGreater(headings[0]["chars"], headings[1]["chars"])
+                self.assertNotIn("content", read.structuredContent["pages"][0])
+
+                section = await session.call_tool("mneme_read", {
+                    "paths": ["/semantic/sections.md"], "mode": "section", "section": "第一",
+                })
+                content = section.structuredContent["pages"][0]["content"]
+                self.assertEqual(content, "# 第一节\n正文第一行\n## 子节\n子节内容\n")
+                self.assertIn("\n", content)
+
+                full = await session.call_tool("mneme_read", {
+                    "paths": ["/semantic/sections.md"], "mode": "full", "max_chars": 20,
+                    "include_file_path": True,
+                })
+                page = full.structuredContent["pages"][0]
+                self.assertTrue(page["truncated"])
+                self.assertEqual(len(page["content"]), 20)
+                self.assertIn("file_path", page)
+
+                graph = await session.call_tool("mneme_graph", {"path": "/semantic/南网%20环境.md"})
+                self.assertEqual(len(graph.structuredContent["backlinks"]), 2)
+                self.assertTrue(graph.structuredContent["backlinks"][0]["excerpt"])
+                outbound = await session.call_tool("mneme_graph", {"path": "/episodic/meeting.md"})
+                self.assertEqual(outbound.structuredContent["outbound"][0]["path"], "/semantic/%E5%8D%97%E7%BD%91%20%E7%8E%AF%E5%A2%83.md")
+                self.assertIn("title", outbound.structuredContent["outbound"][0])
                 validation = await session.call_tool("mneme_validate", {})
                 self.assertTrue(validation.structuredContent["valid"])
+
         asyncio.run(run())
 
     def test_03_compatible_metadata(self):

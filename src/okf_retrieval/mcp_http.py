@@ -22,7 +22,16 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from . import core
-from .mcp_server import _validate_bundle, _xdg_data_home, load_user_config, resolve_root_info
+from .mcp_server import (
+    MCP_TOOL_DEFINITIONS,
+    _validate_bundle,
+    _xdg_data_home,
+    graph_bundle,
+    load_user_config,
+    query_bundle,
+    read_bundle,
+    resolve_root_info,
+)
 from .okf03 import uri
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -39,78 +48,7 @@ MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
 FAILED_PASSCODE_WINDOW_S = 15 * 60
 MAX_FAILED_PASSCODES = 5
 
-MNEME_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "mneme_info",
-        "description": "Inspect the active Mneme memory bundle root path, resolution source, and configured vaults.",
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "vault": {"type": ["string", "null"], "default": None},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "mneme_search",
-        "description": "Search current memories. Returns bundle URIs and real file_path values for direct reading or editing.",
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3},
-                "include_draft": {"type": "boolean", "default": False},
-                "scope": {"type": "string", "enum": ["current", "semantic", "episodic", "archive"], "default": "current"},
-                "vault": {"type": ["string", "null"], "default": None},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "mneme_read_page",
-        "description": "Read a memory page by bundle path starting with /, e.g. /semantic/entities/you.md. Also returns file_path for direct native editing.",
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "level": {"type": "string", "enum": ["l0", "l1", "l2"], "default": "l2"},
-                "vault": {"type": ["string", "null"], "default": None},
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "mneme_backlinks",
-        "description": "List incoming references from concepts across this bundle, including historical pages.",
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "vault": {"type": ["string", "null"], "default": None},
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "mneme_validate",
-        "description": "Validate OKF 0.3 frontmatter, links, and bundle structure after editing Markdown memory files.",
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "vault": {"type": ["string", "null"], "default": None},
-            },
-            "additionalProperties": False,
-        },
-    },
-]
+MNEME_TOOLS = MCP_TOOL_DEFINITIONS
 
 
 def _sha256_hex(value: str) -> str:
@@ -333,64 +271,36 @@ def _execute_mneme_tool(
             "root": str(info.path),
             "source": info.source,
             "vault": info.vault,
-            "configured_vaults": sorted(cfg.vaults.keys()),
+            "configured_vaults": sorted(cfg.vaults),
         }
-
-    if name == "mneme_search":
-        query = arguments.get("query")
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("provide a non-empty search term")
-        limit = arguments.get("limit", 3)
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 20:
-            raise ValueError("limit must be an integer from 1 to 20")
-        include_draft = bool(arguments.get("include_draft", False))
-        scope = arguments.get("scope", "current")
-        if scope not in ("current", "semantic", "episodic", "archive"):
-            raise ValueError(f"invalid scope: {scope!r}")
-        active = ("semantic", "episodic") if scope == "current" else (scope,)
-        history = scope == "archive"
-        result = core.query_index(
+    if name == "mneme_query":
+        return query_bundle(
             target,
-            query,
-            limit=limit,
-            active_prefixes=() if history else active,
-            path_prefix="archive" if history else None,
-            include_deprecated=history,
-            include_draft=history or include_draft,
+            query=arguments.get("query", ""),
+            scope=arguments.get("scope", "all"),
+            sort_by=arguments.get("sort_by"),
+            since=arguments.get("since"),
+            until=arguments.get("until"),
+            limit=arguments.get("limit", 8),
+            include_draft=arguments.get("include_draft", False),
+            include_file_path=arguments.get("include_file_path", False),
         )
-        fields = ("title", "description", "type", "status", "governance", "matched")
-        hits = [
-            dict(
-                {key: hit[key] for key in fields},
-                path=uri(hit["path"]),
-                file_path=str((target / hit["path"]).resolve()),
-            )
-            for hit in result["results"]
-        ]
-        return {"results": hits, "warnings": result["warnings"]}
-
-    if name == "mneme_read_page":
+    if name == "mneme_read":
+        return read_bundle(
+            target,
+            paths=arguments.get("paths"),
+            mode=arguments.get("mode", "full"),
+            section=arguments.get("section"),
+            max_chars=arguments.get("max_chars", 12000),
+            include_file_path=arguments.get("include_file_path", False),
+        )
+    if name == "mneme_graph":
         path_arg = arguments.get("path")
         if not isinstance(path_arg, str) or not path_arg.strip():
             raise ValueError("path is required")
-        level = arguments.get("level", "l2")
-        if level not in ("l0", "l1", "l2"):
-            raise ValueError(f"invalid level: {level!r}")
-        result = core.get_document(target, path_arg, level)
-        rel = result["path"]
-        result["path"] = uri(rel)
-        result["file_path"] = str((target / rel).resolve())
-        return result
-
-    if name == "mneme_backlinks":
-        path_arg = arguments.get("path")
-        if not isinstance(path_arg, str) or not path_arg.strip():
-            raise ValueError("path is required")
-        return core.backlinks(target, path_arg)
-
+        return graph_bundle(target, path_arg)
     if name == "mneme_validate":
         return core.validate_wiki(target)
-
     raise KeyError(f"Unknown tool: {name}")
 
 
