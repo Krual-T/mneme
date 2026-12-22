@@ -52,13 +52,15 @@ work = "/path/to/your/work/memory"
 
 ## MCP Tools (Read-Only Retrieval & Validation)
 
-`mneme-mcp` focuses purely on fast deterministic discovery, reading, backlinks, and OKF 0.3 validation. Writing or editing memory pages uses your host harness's native file tools directly on the returned `file_path`; the derived `.okf/` index auto-syncs incrementally on the next search or backlinks query.
+`mneme-mcp` exposes five read-only tools. Memory pages remain Markdown and YAML source files. Editing uses the host harness file tools after `mneme_query` or `mneme_read` returns a path with `include_file_path=true`.
 
-- `mneme_info(vault=null)`: inspect the active bundle root path, resolution source, and configured vaults.
-- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`: search `semantic/` and `episodic/` (or `archive/`), returning both bundle URIs and real `file_path` paths.
-- `mneme_read_page(path, level="l2", vault=null)`: read a page (`l0` frontmatter, `l1` outline, `l2` full text) with its SHA-256 `revision` and real `file_path`.
-- `mneme_backlinks(path, vault=null)`: list incoming references across the bundle.
-- `mneme_validate(vault=null)`: validate OKF 0.3 frontmatter, links, and structure across the bundle.
+- `mneme_info(vault=null)` inspects the active bundle root, resolution source, and configured vaults.
+- `mneme_query(query="", scope="all", sort_by=null, since=null, until=null, limit=8, include_draft=false, include_file_path=false, vault=null)` returns time-filtered memory items with `total_matched`, `truncated`, summaries, trust, staleness, and update age.
+- `mneme_read(paths, mode="full", section=null, max_chars=12000, include_file_path=false, vault=null)` reads one to five pages as original Markdown, a heading outline, or a heading section.
+- `mneme_graph(path, vault=null)` returns both incoming `backlinks` and outgoing `outbound` references with one-line excerpts.
+- `mneme_validate(vault=null)` validates OKF 0.3 frontmatter, links, and bundle structure.
+
+`mneme_query` and `mneme_read` omit local absolute paths by default. Set `include_file_path=true` when the host harness needs to edit a source file.
 
 ## Development & Tests
 

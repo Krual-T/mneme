@@ -18,14 +18,14 @@ Mneme 是基于 OKF 0.3 的本地 Markdown 长期记忆系统，记忆包分层�
 检索与校验优先用 Mneme MCP（所有 `path` 从包根 `/` 起，如 `/semantic/entities/you.md`），写入和编辑直接用宿主原生文件工具改返回的 `file_path`（`.okf/` 索引会在下次检索时自动增量同步）：
 
 - `mneme_info(vault=null)`：查看当前生效的记忆库根路径 `root`、解析来源及已配置的命名记忆库（`vaults`）。
-- `mneme_search(query, limit=3, scope="current", include_draft=false, vault=null)`：检索 `semantic` 与 `episodic` 并返回真实 `file_path`；查重或认人传 `include_draft=true`，查已归档传 `scope="archive"`。
-- `mneme_read_page(path, level="l2", vault=null)`：读全文与真实 `file_path`（`l0` 仅页头、`l1` 提纲）；遇到 `deprecated` 页顺 `superseded_by` 读新页。
-- `mneme_backlinks(path, vault=null)`：改名、拆页或停用前查入链。
+- `mneme_query(query="", scope="all", sort_by=null, since=null, until=null, limit=8, include_draft=false, include_file_path=false, vault=null)`：按相关性或更新时间检索，空 query 直接列出近期记忆。需要宿主编辑时传 `include_file_path=true`。
+- `mneme_read(paths, mode="full", section=null, max_chars=12000, include_file_path=false, vault=null)`：批量读取 1–5 页，支持完整 Markdown、标题树或单节切片。需要宿主编辑时传 `include_file_path=true`。
+- `mneme_graph(path, vault=null)`：改名、拆页或停用前查入链，同时检查入链和出链。
 - `mneme_validate(vault=null)`：修改或新建 Markdown 页面后校验 OKF 0.3 页头、链接与结构完整性。细节见 [读写与本地核查](references/local.md)。
 
 ## 每次协作的四步动作
 
-1. **先接背景**：新会话读入注入的 `self.md`、`you.md`、`collaboration.md`、`recent.md`；缺上下文时主动用 `mneme_search` 查相关项目、设备或最近经历。
+1. **先接背景**：新会话读入注入的 `self.md`、`you.md`、`collaboration.md`、`recent.md`；缺上下文时主动用 `mneme_query` 查相关项目、设备或最近经历。
 2. **先核对再动手**：动作前区分长期规则、当次临时要求和未确认推测；涉及代码或部署时，从项目页按“用途 → 组件 → 仓库副本 → 设备/工作树 → 现场核对”确认目标，细节见 [判断与定位](references/judgment.md)。
 3. **写完经历顺手挂好入口**：一次排查、会议、实验或值得留念的事先落 `episodic/`；仅将本人明订偏好、稳定关系变化、可复用方法或翻转旧判断的结论更新进 `semantic/`，并**同步在相关项目页或 `recent.md` 挂上链接**。普通一次性问答或临时调试日志不入库。
 4. **关键分歧只问一问**：新证据动摇原有决定且还缺决定下一步的现实时，先说清哪里变了，再把最关键的这 1 个问题抛给用户；材料够就直接判断。

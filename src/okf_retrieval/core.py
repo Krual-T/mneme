@@ -1142,23 +1142,25 @@ def query_index(
     include_deprecated: bool = False,
     trace_level: str = "summary",
     active_prefixes: tuple[str, ...] = (),
+    ignore_default_prefixes: bool = False,
 ) -> dict[str, Any]:
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
         return _query_locked(root, query, limit, path_prefix, include_journal, concept_type,
-                             include_draft, include_deprecated, trace_level, active_prefixes)
+                             include_draft, include_deprecated, trace_level, active_prefixes, ignore_default_prefixes)
 
 
 def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
                   include_journal: bool, concept_type: str | None, include_draft: bool,
-                  include_deprecated: bool, trace_level: str, active_prefixes: tuple[str, ...]) -> dict[str, Any]:
+                  include_deprecated: bool, trace_level: str, active_prefixes: tuple[str, ...],
+                  ignore_default_prefixes: bool) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
     if trace_level not in {"summary", "full"}:
         raise ValueError("trace must be summary or full")
     config = load_config(root)
-    prefixes = active_prefixes or config.default_path_prefixes
+    prefixes = () if ignore_default_prefixes else (active_prefixes or config.default_path_prefixes)
     if path_prefix:
         prefixes = (_safe_filter_path(path_prefix, "path-prefix"),)
     elif include_journal and prefixes and "journal" not in prefixes:
@@ -1167,17 +1169,11 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
     tokens = query_tokens(query)
     required_relationship_subjects = relationship_subjects(query)
     trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
-    if not tokens:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "query": query,
-            "semantic": None,
-            "results": [],
-            "warnings": ["query produced no searchable tokens"],
-            "trace": trace,
-        }
-    filters = ["search MATCH ?"]
-    parameters: list[Any] = [_fts_expression(tokens)]
+    filters: list[str] = []
+    parameters: list[Any] = []
+    if tokens:
+        filters.append("search MATCH ?")
+        parameters.append(_fts_expression(tokens))
     if prefixes:
         prefix_filter = "(documents.path = ? OR substr(documents.path, 1, ?) = ?)"
         filters.append("(" + " OR ".join(prefix_filter for _ in prefixes) + ")")
@@ -1192,12 +1188,22 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
         filters.append("lower(documents.status) != 'draft'")
     if not include_deprecated:
         filters.append("lower(documents.status) != 'deprecated'")
+    if tokens:
+        source_sql = (
+            "FROM search JOIN documents ON documents.id = search.document_id WHERE "
+            + " AND ".join(filters)
+        )
+    else:
+        source_sql = (
+            "FROM documents LEFT JOIN search ON documents.id = search.document_id WHERE "
+            + " AND ".join(filters)
+            if filters else "FROM documents LEFT JOIN search ON documents.id = search.document_id"
+        )
     sql = (
         "SELECT documents.*, search.title AS terms_title, search.aliases AS terms_aliases, "
         "search.metadata AS terms_metadata, search.headings AS terms_headings, "
         "search.body AS terms_body, search.path AS terms_path "
-        "FROM search JOIN documents ON documents.id = search.document_id WHERE "
-        + " AND ".join(filters)
+        + source_sql
     )
     with connect(database, read_only=True) as connection:
         rows = list(connection.execute(sql, parameters))
@@ -1207,7 +1213,10 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
             not _row_contains_subject(row, subject) for subject in required_relationship_subjects
         ):
             continue
-        lexical, reasons, strong = _lexical_score(row, query, tokens, weigh_coverage=config.v03)
+        if tokens:
+            lexical, reasons, strong = _lexical_score(row, query, tokens, weigh_coverage=config.v03)
+        else:
+            lexical, reasons, strong = 0.0, [], True
         stale = is_stale(row["stale_after"], v03=config.v03)
         if active_prefixes and stale:
             continue
@@ -1362,5 +1371,12 @@ def backlinks(wiki_root: Path, requested: str) -> dict[str, Any]:
                    JOIN documents ON documents.path=links.source WHERE target=?
                    ORDER BY source, location, fragment""", (target,)
             )
-            return {"path": okf03.uri(target),
-                    "links": [dict(row, source=okf03.uri(row["source"])) for row in rows]}
+            outbound = connection.execute(
+                """SELECT target, fragment, location, context FROM links
+                   WHERE source=? ORDER BY target, location, fragment""", (target,)
+            )
+            return {
+                "path": okf03.uri(target),
+                "links": [dict(row, source=okf03.uri(row["source"])) for row in rows],
+                "outbound": [dict(row, target=okf03.uri(row["target"])) for row in outbound],
+            }

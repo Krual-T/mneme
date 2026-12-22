@@ -4,9 +4,9 @@ Markdown 文件是 Mneme 的唯一真相源，派生索引 `.okf/index.sqlite3` 
 
 ## 检索与直接编辑
 
-- **检索与定位**：先用 `mneme_info` 拿当前记忆库根路径 `root`，或用 `mneme_search` 检索（默认返回 `semantic` 与 `episodic` 前 3 条，`limit` 可设 `1`–`20`；查重/认人传 `include_draft=true`，查历史传 `scope="archive"`）。返回结果同时包含包内路径 `path` 和磁盘绝对路径 `file_path`。
-- **读原文与替代链**：`mneme_read_page` 返回正文和 `file_path`。遇到 `status: deprecated` 时，沿 `superseded_by` 一直追到当前有效页；若目标缺失、成环或去向不唯一，先指出缺口再处理。
-- **直接写入与编辑**：使用当前宿主的原生文件编辑/写入工具直接修改 `file_path`（或按 `root` 下路径新建 `.md`），保留未知 frontmatter 字段和已有 `sources`。改名、合并或拆页前先用 `mneme_backlinks` 查清入链，一并更新新页、旧页的 `deprecated` 存根以及受影响的入链页面。
+- **检索与定位**：先用 `mneme_info` 拿当前记忆库根路径 `root`，或用 `mneme_query` 检索（默认空 query 按更新时间返回前 8 条，`limit` 可设 `1`–`20`；查重/认人传 `include_draft=true`，查历史传 `scope="archive"`）。默认只返回包内路径，需要编辑时显式传 `include_file_path=true`。
+- **读原文与替代链**：`mneme_read` 用 `paths` 传 1–5 个页面，`mode="full"` 返回原样 Markdown，`mode="outline"` 返回真实标题树，`mode="section"` 按标题前缀切片。需要编辑时显式传 `include_file_path=true`。遇到 `status: deprecated` 时，沿 `superseded_by` 一直追到当前有效页。
+- **直接写入与编辑**：使用当前宿主的原生文件编辑/写入工具直接修改 `file_path`（或按 `root` 下路径新建 `.md`），保留未知 frontmatter 字段和已有 `sources`。改名、合并或拆页前先用 `mneme_graph` 查清入链，一并更新新页、旧页的 `deprecated` 存根以及受影响的入链页面。
 - **改后校验**：涉及多页联动、改名或新建结构页后，调用 `mneme_validate` 确认 OKF 0.3 页头和链接零错误。
 
 ## 本地 CLI 核查

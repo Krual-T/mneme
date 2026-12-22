@@ -182,8 +182,16 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
             body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode(),
         )
         assert status == 200
-        tool_names = [t["name"] for t in json.loads(raw)["result"]["tools"]]
-        assert tool_names == ["mneme_info", "mneme_search", "mneme_read_page", "mneme_backlinks", "mneme_validate"]
+        listed_tools = json.loads(raw)["result"]["tools"]
+        tool_names = [t["name"] for t in listed_tools]
+        assert tool_names == ["mneme_info", "mneme_query", "mneme_read", "mneme_graph", "mneme_validate"]
+        for tool in listed_tools:
+            assert tool["annotations"] == {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            }
 
         status, _, raw = _request(
             f"{base}/mcp",
@@ -194,13 +202,13 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
                     "jsonrpc": "2.0",
                     "id": 3,
                     "method": "tools/call",
-                    "params": {"name": "mneme_search", "arguments": {"query": "Cloudflare"}},
+                    "params": {"name": "mneme_query", "arguments": {"query": "Cloudflare"}},
                 }
             ).encode(),
         )
         assert status == 200
         call_res = json.loads(raw)["result"]
-        assert call_res["structuredContent"]["results"][0]["path"] == "/semantic/entities/you.md"
+        assert call_res["structuredContent"]["items"][0]["path"] == "/semantic/entities/you.md"
 
         # 5. Refresh + Revoke
         status, _, ref_raw = _request(
