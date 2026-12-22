@@ -4,6 +4,7 @@
 
 This repository packages:
 - **MCP Server (`mneme-mcp`)**: local `stdio` MCP server with zero-config XDG defaults, user-level multi-vault configuration, and MCP `roots/list` workspace discovery.
+- **Remote HTTP MCP Server (`mneme-mcp-http`)**: standalone Streamable HTTP + OAuth 2.0/PKCE gateway for remote MCP clients (such as Web Gemini Custom Connectors) behind a reverse proxy or Cloudflare Tunnel, with zero extra dependencies.
 - **CLI (`wiki-retrieval`, `mneme-context`)**: validation, indexing, deterministic search, backlinks, and context injection.
 - **Dual-compatible Plugin (`plugin.json` + `.codex-plugin/plugin.json`)**: ships `mneme-mcp` together with the `skills/using-mneme` skill for both **Antigravity (AGY)** and **Codex**.
 
