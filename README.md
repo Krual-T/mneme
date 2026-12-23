@@ -62,6 +62,8 @@ work = "/path/to/your/work/memory"
 
 `mneme_query` and `mneme_read` omit local absolute paths by default. Set `include_file_path=true` when the host harness needs to edit a source file.
 
+`mneme-mcp-http` keeps its OAuth-protected listener unchanged by default. To also expose a second, unauthenticated listener for clients on the same machine, set `MNEME_MCP_LOCAL_PORT` (or pass `--local-port`); it binds only to `127.0.0.1` and uses `/mneme/mcp` by default. Set `MNEME_MCP_LOCAL_PATH` (or `--local-path`) to change that route. The local listener rejects reverse-proxy forwarding headers and does not expose OAuth endpoints.
+
 ## Development & Tests
 
 ```bash
