@@ -4,7 +4,9 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
+import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -69,6 +71,8 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
         base = f"http://127.0.0.1:{handle.port}"
         assert handle.credentials["created"] is True
         assert handle.credentials["clientId"].startswith("mneme_")
+        assert handle.local_port is None
+        assert handle.local_mcp_path is None
         mode = stat.S_IMODE(os.stat(state_path).st_mode)
         assert mode & 0o077 == 0
 
@@ -251,3 +255,147 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
         assert revoke_all_tokens(state_path) == 0
     finally:
         handle.close()
+
+
+def test_mneme_mcp_http_local_port_and_sse(tmp_path: Path) -> None:
+    bundle = _make_bundle(tmp_path)
+    state_path = tmp_path / "mneme-mcp-oauth.json"
+    handle = start_mneme_http_server(
+        host="127.0.0.1",
+        port=0,
+        local_port=0,
+        state_path=state_path,
+        public_origin="https://mneme.example.com",
+        mcp_path="/mcp",
+        local_path="/mneme/mcp",
+        root=bundle,
+        quiet=True,
+    )
+    assert handle.local_port is not None
+    assert handle.local_mcp_path == "/mneme/mcp"
+    assert handle.local_port != handle.port
+    try:
+        local = f"http://127.0.0.1:{handle.local_port}"
+
+        status, _, raw = _request(f"{local}/health")
+        assert status == 200
+        assert json.loads(raw) == {"ok": True, "localPath": "/mneme/mcp"}
+
+        initialize = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"},
+        }
+        status, headers, raw = _request(
+            f"{local}/mneme/mcp",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(initialize).encode(),
+        )
+        assert status == 200
+        session_id = headers["Mcp-Session-Id"]
+        assert json.loads(raw)["result"]["serverInfo"]["name"] == "mneme"
+
+        status, _, raw = _request(
+            f"{local}/mneme/mcp",
+            method="POST",
+            headers={"Content-Type": "application/json", "Mcp-Session-Id": session_id},
+            body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode(),
+        )
+        assert status == 200
+        assert [tool["name"] for tool in json.loads(raw)["result"]["tools"]] == [
+            "mneme_info",
+            "mneme_query",
+            "mneme_read",
+            "mneme_graph",
+            "mneme_validate",
+        ]
+
+        status, _, raw = _request(
+            f"{local}/mneme/mcp",
+            method="POST",
+            headers={"Content-Type": "application/json", "Mcp-Session-Id": session_id},
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "mneme_info", "arguments": {}},
+                }
+            ).encode(),
+        )
+        assert status == 200
+        assert json.loads(raw)["result"]["structuredContent"]["root"] == str(bundle)
+
+        status, _, _ = _request(
+            f"{local}/mneme/mcp",
+            method="DELETE",
+            headers={"Mcp-Session-Id": session_id},
+        )
+        assert status == 204
+
+        status, _, raw = _request(
+            f"{local}/mneme/mcp",
+            method="POST",
+            headers={"Content-Type": "application/json", "CF-Connecting-IP": "1.2.3.4"},
+            body=json.dumps(initialize).encode(),
+        )
+        assert status == 403
+        assert json.loads(raw)["error"] == "forbidden"
+
+        status, _, _ = _request(
+            f"{local}/mneme/mcp",
+            method="GET",
+            headers={"X-Forwarded-For": "1.2.3.4"},
+        )
+        assert status == 403
+
+        status, _, _ = _request(f"http://127.0.0.1:{handle.port}/mcp", method="POST", headers={"Content-Type": "application/json"}, body=b"{}")
+        assert status == 401
+
+        status, _, _ = _request(f"{local}/mneme/mcp", method="GET")
+        assert status == 405
+
+        sock = socket.create_connection(("127.0.0.1", handle.local_port), timeout=3)
+        sock.settimeout(3)
+        sock.sendall(
+            b"GET /mneme/mcp HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Accept: text/event-stream\r\n"
+            b"Connection: keep-alive\r\n\r\n"
+        )
+        response = b""
+        while b": ok\n\n" not in response:
+            response += sock.recv(4096)
+        assert b"200 OK" in response
+        assert b"Content-Type: text/event-stream; charset=utf-8" in response
+        assert b": ok\n\n" in response
+        started = time.monotonic()
+        handle.close()
+        assert time.monotonic() - started < 3
+        sock.close()
+        handle = None
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def test_mneme_mcp_http_local_port_collision_rejected(tmp_path: Path) -> None:
+    bundle = _make_bundle(tmp_path)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    try:
+        start_mneme_http_server(
+            host="127.0.0.1",
+            port=port,
+            local_port=port,
+            state_path=tmp_path / "mneme-mcp-oauth.json",
+            root=bundle,
+            quiet=True,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("local_port equal to public port must be rejected")

@@ -14,7 +14,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -326,6 +326,7 @@ class _OAuthMcpContext:
         self.auth_codes: dict[str, dict[str, Any]] = {}
         self.sessions: set[str] = set()
         self.failed_passcode_ts: list[float] = []
+        self.sse_stop = threading.Event()
 
     def prune(self) -> None:
         now = time.time()
@@ -480,11 +481,22 @@ class MnemeHttpServerHandle:
     mcp_path: str
     state_path: Path
     credentials: dict[str, Any]
+    _ctx: _OAuthMcpContext = field(repr=False)
+    local_port: int | None = None
+    local_mcp_path: str | None = None
+    local_server: ThreadingHTTPServer | None = None
+    local_thread: threading.Thread | None = None
 
     def close(self) -> None:
+        self._ctx.sse_stop.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
+        if self.local_server is not None:
+            self.local_server.shutdown()
+            self.local_server.server_close()
+        if self.local_thread is not None:
+            self.local_thread.join(timeout=5)
 
 
 def start_mneme_http_server(
@@ -494,6 +506,8 @@ def start_mneme_http_server(
     state_path: Path | None = None,
     public_origin: str | None = None,
     mcp_path: str = "/mcp",
+    local_port: int | None = None,
+    local_path: str = "/mneme/mcp",
     root: Path | None = None,
     initial_passcode: str | None = None,
     quiet: bool = False,
@@ -508,6 +522,7 @@ def start_mneme_http_server(
         initial_passcode=initial_passcode,
         quiet=quiet,
     )
+    local_mcp_path = _normalize_mcp_path(local_path)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -573,6 +588,62 @@ def start_mneme_http_server(
                     self.send_header(k, v)
             self.end_headers()
             self._log_http(status, urlparse(self.path).path)
+
+        def _send_sse(self) -> None:
+            self.close_connection = True
+            self.send_response(200)
+            self._common_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                self.wfile.write(b": ok\n\n")
+                self.wfile.flush()
+                while not ctx.sse_stop.wait(15):
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            self._log_http(200, urlparse(self.path).path)
+
+        def _handle_mcp_post(self) -> None:
+            try:
+                payload = json.loads(self._read_body(MAX_MCP_BODY_BYTES).decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                return
+
+            session_ref: dict[str, str | None] = {"value": self.headers.get("Mcp-Session-Id")}
+            if isinstance(payload, list):
+                results = [
+                    r
+                    for item in payload
+                    if isinstance(item, dict) and (r := ctx.handle_jsonrpc(item, session_ref)) is not None
+                ]
+                extra = {"Mcp-Session-Id": session_ref["value"]} if session_ref["value"] else None
+                if not results:
+                    self._send_empty(202, extra)
+                else:
+                    self._send_json(200, results, extra)
+                return
+
+            if not isinstance(payload, dict):
+                self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                return
+            result = ctx.handle_jsonrpc(payload, session_ref)
+            extra = {"Mcp-Session-Id": session_ref["value"]} if session_ref["value"] else None
+            if result is None:
+                self._send_empty(202, extra)
+            else:
+                self._send_json(200, result, extra)
+
+        def _handle_mcp_delete(self) -> None:
+            sid = self.headers.get("Mcp-Session-Id")
+            if sid:
+                with ctx.lock:
+                    ctx.sessions.discard(sid)
+            self._send_empty(204)
 
         def _read_body(self, max_bytes: int) -> bytes:
             length = int(self.headers.get("Content-Length") or "0")
@@ -902,55 +973,88 @@ def start_mneme_http_server(
                     return
 
                 if method == "POST":
-                    try:
-                        payload = json.loads(self._read_body(MAX_MCP_BODY_BYTES).decode("utf-8"))
-                    except Exception:
-                        self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
-                        return
+                    self._handle_mcp_post()
+                    return
 
-                    session_ref: dict[str, str | None] = {"value": self.headers.get("Mcp-Session-Id")}
-                    if isinstance(payload, list):
-                        results = [
-                            r
-                            for item in payload
-                            if isinstance(item, dict) and (r := ctx.handle_jsonrpc(item, session_ref)) is not None
-                        ]
-                        extra = {"Mcp-Session-Id": session_ref["value"]} if session_ref["value"] else None
-                        if not results:
-                            self._send_empty(202, extra)
-                        else:
-                            self._send_json(200, results, extra)
-                        return
-
-                    if not isinstance(payload, dict):
-                        self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
-                        return
-                    result = ctx.handle_jsonrpc(payload, session_ref)
-                    extra = {"Mcp-Session-Id": session_ref["value"]} if session_ref["value"] else None
-                    if result is None:
-                        self._send_empty(202, extra)
-                    else:
-                        self._send_json(200, result, extra)
+                if method == "GET" and "text/event-stream" in (self.headers.get("Accept") or ""):
+                    self._send_sse()
                     return
 
                 if method == "DELETE":
-                    sid = self.headers.get("Mcp-Session-Id")
-                    if sid:
-                        with ctx.lock:
-                            ctx.sessions.discard(sid)
-                    self._send_empty(204)
+                    self._handle_mcp_delete()
                     return
 
-                self._send_empty(405, {"Allow": "POST, DELETE, OPTIONS"})
+                self._send_empty(405, {"Allow": "POST, GET, DELETE, OPTIONS"})
                 return
 
             self._send_json(404, {"error": "not_found"}, head_only=head_only)
 
     server = ThreadingHTTPServer((host, port), Handler)
     actual_port = int(server.server_address[1])
+    local_server: ThreadingHTTPServer | None = None
+    local_thread: threading.Thread | None = None
+    actual_local_port: int | None = None
+
+    class LocalHandler(Handler):
+        def do_OPTIONS(self) -> None:
+            self._dispatch(head_only=False)
+
+        def _dispatch(self, *, head_only: bool) -> None:
+            if any(name in self.headers for name in ("CF-Connecting-IP", "X-Forwarded-For", "Forwarded", "X-Real-IP")):
+                self._send_json(
+                    403,
+                    {
+                        "error": "forbidden",
+                        "error_description": "Proxy-forwarded requests are not allowed on local MCP port.",
+                    },
+                    head_only=head_only,
+                )
+                return
+
+            with ctx.lock:
+                ctx.prune()
+            path = urlparse(self.path).path
+            method = self.command
+
+            if path == "/health" and method in ("GET", "HEAD"):
+                self._send_json(200, {"ok": True, "localPath": local_mcp_path}, head_only=head_only)
+                return
+
+            if path == local_mcp_path:
+                if method == "OPTIONS":
+                    self._send_empty(204)
+                    return
+                if method == "POST":
+                    self._handle_mcp_post()
+                    return
+                if method == "GET":
+                    if "text/event-stream" in (self.headers.get("Accept") or ""):
+                        self._send_sse()
+                    else:
+                        self._send_empty(405, {"Allow": "POST, GET, DELETE, OPTIONS"})
+                    return
+                if method == "DELETE":
+                    self._handle_mcp_delete()
+                    return
+
+            self._send_json(404, {"error": "not_found"}, head_only=head_only)
+
+    if local_port is not None:
+        if local_port != 0 and local_port == actual_port:
+            server.server_close()
+            raise ValueError("local_port must differ from the public HTTP port.")
+        try:
+            local_server = ThreadingHTTPServer(("127.0.0.1", local_port), LocalHandler)
+        except Exception:
+            server.server_close()
+            raise
+        actual_local_port = int(local_server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return MnemeHttpServerHandle(
+    if local_server is not None:
+        local_thread = threading.Thread(target=local_server.serve_forever, daemon=True)
+        local_thread.start()
+    handle = MnemeHttpServerHandle(
         server=server,
         thread=thread,
         host=host,
@@ -958,7 +1062,13 @@ def start_mneme_http_server(
         mcp_path=ctx.mcp_path,
         state_path=resolved_state,
         credentials=ctx.credentials,
+        local_port=actual_local_port,
+        local_mcp_path=local_mcp_path if local_port is not None else None,
+        local_server=local_server,
+        local_thread=local_thread,
+        _ctx=ctx,
     )
+    return handle
 
 
 def main() -> None:
@@ -966,6 +1076,9 @@ def main() -> None:
     parser.add_argument("--host", default=os.environ.get("MNEME_MCP_HTTP_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MNEME_MCP_HTTP_PORT", "8789")))
     parser.add_argument("--path", default=os.environ.get("MNEME_MCP_HTTP_PATH", "/mcp"))
+    local_port_env = (os.environ.get("MNEME_MCP_LOCAL_PORT") or "").strip()
+    parser.add_argument("--local-port", type=int, default=int(local_port_env) if local_port_env else None)
+    parser.add_argument("--local-path", default=os.environ.get("MNEME_MCP_LOCAL_PATH", "/mneme/mcp"))
     parser.add_argument("--public-origin", default=os.environ.get("MNEME_MCP_PUBLIC_ORIGIN"))
     parser.add_argument("--root", type=Path, default=None, help="optional explicit path of one authorized OKF 0.3 bundle")
     parser.add_argument("--state", type=Path, default=None, help="path to OAuth state JSON (default: $XDG_DATA_HOME/mneme/mneme-mcp-oauth.json)")
@@ -1021,6 +1134,8 @@ def main() -> None:
         state_path=state_path,
         public_origin=args.public_origin,
         mcp_path=args.path,
+        local_port=args.local_port,
+        local_path=args.local_path,
         root=args.root,
         initial_passcode=args.passcode,
     )
@@ -1029,6 +1144,11 @@ def main() -> None:
             {
                 "event": "mneme-mcp-http-started",
                 "listen": f"http://{handle.host}:{handle.port}{handle.mcp_path}",
+                **(
+                    {"localListen": f"http://127.0.0.1:{handle.local_port}{handle.local_mcp_path}"}
+                    if handle.local_port is not None and handle.local_mcp_path is not None
+                    else {}
+                ),
                 "publicOrigin": args.public_origin or None,
                 "statePath": str(handle.state_path),
                 "clientId": handle.credentials["clientId"],
