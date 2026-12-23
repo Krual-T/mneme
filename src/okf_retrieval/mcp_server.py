@@ -40,7 +40,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "mneme_query",
-        "description": "Query Mneme memories by relevance or update time.",
+        "description": "Query Mneme memories by relevance or update time (limit 1-20; use focused queries instead of packing unrelated topics into one call).",
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -269,23 +269,7 @@ def _timestamp(value: Any) -> datetime | None:
 
 
 def _updated_at(document: core.Document) -> datetime:
-    generated = document.frontmatter.get("generated")
-    if isinstance(generated, dict):
-        parsed = _timestamp(generated.get("at"))
-        if parsed is not None:
-            return parsed
-    verified = document.frontmatter.get("verified")
-    events = verified if isinstance(verified, list) else [verified]
-    timestamps = [
-        parsed
-        for event in events
-        if isinstance(event, dict)
-        for parsed in [_timestamp(event.get("at"))]
-        if parsed is not None
-    ]
-    if timestamps:
-        return max(timestamps)
-    return datetime.fromtimestamp(document.source.path.stat().st_mtime, tz=_local_zone()).astimezone()
+    return core.document_updated_at(document.frontmatter, document.source.mtime_ns)
 
 
 def _age(updated: datetime, now: datetime | None = None) -> str:
@@ -330,8 +314,7 @@ def _load_document(root: Path, requested: str) -> tuple[str, core.Document]:
 
 
 def _summary(document: core.Document) -> str:
-    text = document.description or document.abstract or core.first_excerpt(document.body, 120)
-    return text if len(text) <= 120 else text[:119].rstrip() + "…"
+    return core.document_summary(document.description, document.abstract, document.body)
 
 
 def _scope_options(scope: str) -> tuple[tuple[str, ...], str | None, bool, bool]:
@@ -372,41 +355,41 @@ def query_bundle(
     result = core.query_index(
         target,
         query,
-        limit=100000,
+        limit=limit,
         active_prefixes=active,
         path_prefix=path_prefix,
         include_deprecated=include_deprecated,
         include_draft=include_history_drafts or include_draft,
         ignore_default_prefixes=False,
+        sort_by=sort_by,
+        since_ts=since_at.timestamp() if since_at is not None else None,
+        until_ts=until_at.timestamp() if until_at is not None else None,
     )
-    matches: list[tuple[dict[str, Any], datetime]] = []
+    now = datetime.now().astimezone()
+    local_tz = _local_zone()
+    items: list[dict[str, Any]] = []
     for hit in result["results"]:
-        relative, document = _load_document(target, hit["path"])
-        updated = _updated_at(document)
-        if since_at is not None and updated < since_at:
-            continue
-        if until_at is not None and updated > until_at:
-            continue
-        stale = core.is_stale(document.stale_after, v03=True)
+        relative = hit["path"]
+        updated_ts = float(hit.get("updated_at_ts") or 0.0)
+        updated_dt = datetime.fromtimestamp(updated_ts, tz=local_tz).astimezone()
+        governance = hit.get("governance") or {}
         item: dict[str, Any] = {
             "path": uri(relative),
-            "title": document.title,
-            "summary": _summary(document),
-            "type": document.concept_type,
-            "updated_at": updated.isoformat(timespec="seconds"),
-            "age": _age(updated),
-            "trust": document.trust or "unverified",
-            "stale": stale,
+            "title": hit["title"],
+            "summary": hit.get("summary") or "",
+            "type": hit["type"],
+            "updated_at": hit.get("updated_at") or updated_dt.isoformat(timespec="seconds"),
+            "age": _age(updated_dt, now=now),
+            "trust": governance.get("trust") or "unverified",
+            "stale": bool(governance.get("stale")),
         }
         if include_file_path:
-            item["file_path"] = str(document.source.path.resolve())
-        matches.append((item, updated))
-    if sort_by == "updated_at":
-        matches.sort(key=lambda pair: (-pair[1].timestamp(), pair[0]["path"]))
-    items = [item for item, _ in matches[:limit]]
+            item["file_path"] = str((target / relative).resolve())
+        items.append(item)
+    total_matched = int(result.get("total_matched", len(items)))
     return {
-        "total_matched": len(matches),
-        "truncated": len(matches) > limit,
+        "total_matched": total_matched,
+        "truncated": total_matched > limit,
         "items": items,
         "warnings": result["warnings"],
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -10,7 +11,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as dt_time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -18,12 +19,16 @@ import yaml
 
 
 SCHEMA_VERSION = 1
-INDEX_SCHEMA_VERSION = "2"
+INDEX_SCHEMA_VERSION = "3"
 RESERVED_MARKDOWN = {"index.md", "log.md"}
 CONFIG_NAME = ".okf-retrieval.yaml"
 DEFAULT_L1_LIMIT = 2400
 SECTION_EXCERPT_LIMIT = 320
+RACY_STAT_WINDOW_NS = 2_000_000_000
+RECENCY_HALF_LIFE_DAYS = 45.0
+EPISODIC_RECENCY_FLOOR = 0.90
 LATIN_RE = re.compile(r"[a-z0-9]+(?:[._+:/-][a-z0-9]+)*", re.IGNORECASE)
+LATIN_SPLIT_RE = re.compile(r"[._+:/-]+")
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
@@ -75,6 +80,8 @@ class SourceFile:
     relative: str
     mtime_ns: int
     size: int
+    ctime_ns: int = 0
+    ino: int = 0
 
 
 @dataclass
@@ -100,6 +107,9 @@ class Document:
     configured_l1: list[str]
     l0: str
     l1: str
+    updated_at: str = ""
+    updated_at_ts: float = 0.0
+    summary: str = ""
 
 
 def discover_wiki_root(start: Path | None = None, explicit: Path | None = None) -> Path:
@@ -153,27 +163,97 @@ def plain_markdown(text: str) -> str:
     return normalize_space(re.sub(r"[*_~]", "", text))
 
 
-def search_tokens(text: str) -> list[str]:
+def index_tokens(text: str) -> list[str]:
+    """Tokenize text for FTS5 indexing while preserving term frequencies and Latin sub-parts."""
     lowered = text.lower()
-    tokens = [match.group(0) for match in LATIN_RE.finditer(lowered)]
+    tokens: list[str] = []
+    for match in LATIN_RE.finditer(lowered):
+        tok = match.group(0)
+        tokens.append(tok)
+        parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+        if len(parts) > 1:
+            tokens.extend(parts)
     for match in CJK_RE.finditer(lowered):
         sequence = match.group(0)
-        if len(sequence) == 1:
+        length = len(sequence)
+        if length <= 2:
             tokens.append(sequence)
         else:
-            if len(sequence) <= 8:
+            if length <= 8:
                 tokens.append(sequence)
-            tokens.extend(sequence[index : index + 2] for index in range(len(sequence) - 1))
-            if len(sequence) >= 3:
-                tokens.extend(sequence[index : index + 3] for index in range(len(sequence) - 2))
-    return list(dict.fromkeys(token for token in tokens if token))
+            tokens.extend(sequence[index : index + 2] for index in range(length - 1))
+            if length > 3:
+                tokens.extend(sequence[index : index + 3] for index in range(length - 2))
+    return tokens
 
 
-def query_tokens(text: str) -> list[str]:
+def index_document(text: str) -> str:
+    return " ".join(index_tokens(text))
+
+
+def search_tokens(text: str) -> list[str]:
+    return list(dict.fromkeys(token for token in index_tokens(text) if token))
+
+
+def weighted_query_tokens(text: str) -> tuple[dict[str, float], dict[str, int], set[str]]:
+    """Return (token -> weight, token -> segment_id, long_run_subgrams)."""
     cleaned = text
     for phrase in GENERIC_QUERY_WORDS:
         cleaned = cleaned.replace(phrase, " ")
-    return search_tokens(cleaned)
+    lowered = cleaned.lower()
+    weights: dict[str, float] = {}
+    seg_ids: dict[str, int] = {}
+    long_run_subgrams: set[str] = set()
+    segment = 0
+    for match in LATIN_RE.finditer(lowered):
+        tok = match.group(0)
+        segment += 1
+        weights[tok] = max(weights.get(tok, 0.0), 1.0)
+        seg_ids.setdefault(tok, segment)
+        parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+        if len(parts) > 1:
+            sub_weight = 0.5 / len(parts)
+            for part in parts:
+                if len(part) >= 2:
+                    weights[part] = max(weights.get(part, 0.0), sub_weight)
+                    seg_ids.setdefault(part, segment)
+    for match in CJK_RE.finditer(lowered):
+        sequence = match.group(0)
+        segment += 1
+        length = len(sequence)
+        if length <= 2:
+            weights[sequence] = max(weights.get(sequence, 0.0), 1.0)
+            seg_ids.setdefault(sequence, segment)
+            continue
+        # 1 Chinese word (~2 chars) carries parity budget with 1 Latin word.
+        target_budget = length / 2.0
+        parts_list: list[tuple[str, float]] = []
+        if length <= 8:
+            parts_list.append((sequence, 1.8))
+        for index in range(length - 1):
+            bg = sequence[index : index + 2]
+            parts_list.append((bg, 1.0))
+            if length >= 5:
+                long_run_subgrams.add(bg)
+        if length > 3:
+            for index in range(length - 2):
+                tg = sequence[index : index + 3]
+                parts_list.append((tg, 1.3))
+                if length >= 5:
+                    long_run_subgrams.add(tg)
+        run_weights: dict[str, float] = {}
+        for tok, raw_w in parts_list:
+            run_weights[tok] = max(run_weights.get(tok, 0.0), raw_w)
+        total_raw = sum(run_weights.values()) or 1.0
+        for tok, raw_w in run_weights.items():
+            scaled = target_budget * (raw_w / total_raw)
+            weights[tok] = max(weights.get(tok, 0.0), scaled)
+            seg_ids.setdefault(tok, segment)
+    return weights, seg_ids, long_run_subgrams
+
+
+def query_tokens(text: str) -> list[str]:
+    return list(weighted_query_tokens(text)[0].keys())
 
 
 def query_phrases(text: str) -> list[str]:
@@ -187,6 +267,112 @@ def query_phrases(text: str) -> list[str]:
 
 def search_document(text: str) -> str:
     return " ".join(search_tokens(text))
+
+
+def _damerau_levenshtein_le1(a: str, b: str) -> bool:
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if a == b:
+        return True
+    if la == lb:
+        diffs = [idx for idx in range(la) if a[idx] != b[idx]]
+        if len(diffs) == 1:
+            return True
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+            i, j = diffs
+            return a[i] == b[j] and a[j] == b[i]
+        return False
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            j += 1
+        else:
+            return False
+    return True
+
+
+EPISODIC_DATE_RE = re.compile(r"^episodic/(\d{4})/(\d{2})/(\d{2})(?:[/.\-]|$)")
+EPISODIC_WEEK_RE = re.compile(r"^episodic/weeks/\d{4}/(\d{4})-W(\d{2})(?:[/.\-]|$)")
+
+
+def _episodic_event_ts(path: str, fallback_ts: float) -> float:
+    """Extract the true event timestamp from dated episodic/ paths for recency ranking."""
+    match = EPISODIC_DATE_RE.match(path)
+    if match:
+        try:
+            event_date = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            return datetime.combine(event_date, dt_time(23, 59, 59), tzinfo=_local_zone()).timestamp()
+        except ValueError:
+            pass
+    week_match = EPISODIC_WEEK_RE.match(path)
+    if week_match:
+        try:
+            event_date = date.fromisocalendar(int(week_match.group(1)), int(week_match.group(2)), 7)
+            return datetime.combine(event_date, dt_time(23, 59, 59), tzinfo=_local_zone()).timestamp()
+        except ValueError:
+            pass
+    return fallback_ts
+
+
+def _local_zone() -> Any:
+    return datetime.now().astimezone().tzinfo
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        result = value
+    elif isinstance(value, date):
+        result = datetime.combine(value, dt_time.min)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            result = datetime.combine(date.fromisoformat(text), dt_time.min)
+        else:
+            try:
+                result = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+    else:
+        return None
+    if result.tzinfo is None or result.utcoffset() is None:
+        result = result.replace(tzinfo=_local_zone())
+    return result.astimezone()
+
+
+def document_updated_at(frontmatter: dict[str, Any], mtime_ns: int) -> datetime:
+    generated = frontmatter.get("generated")
+    if isinstance(generated, dict):
+        parsed = parse_timestamp(generated.get("at"))
+        if parsed is not None:
+            return parsed
+    verified = frontmatter.get("verified")
+    events = verified if isinstance(verified, list) else [verified]
+    timestamps = [
+        parsed
+        for event in events
+        if isinstance(event, dict)
+        for parsed in [parse_timestamp(event.get("at"))]
+        if parsed is not None
+    ]
+    if timestamps:
+        return max(timestamps)
+    return datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=_local_zone()).astimezone()
+
+
+def document_summary(description: str, abstract: str, body: str, limit: int = 120) -> str:
+    text = description or abstract or first_excerpt(body, limit)
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def parse_markdown(path: Path) -> tuple[dict[str, Any], str, str]:
@@ -542,6 +728,7 @@ def load_document(source: SourceFile, config: Config, warnings: list[str] | None
     description = normalize_space(serialize_scalar(frontmatter.get("description")))
     abstract = normalize_space(serialize_scalar(frontmatter.get("abstract")))
     verified_value = frontmatter.get("verified")
+    updated_dt = document_updated_at(frontmatter, source.mtime_ns)
     document = Document(
         source=source,
         frontmatter=frontmatter,
@@ -572,6 +759,9 @@ def load_document(source: SourceFile, config: Config, warnings: list[str] | None
         ],
         l0="",
         l1="",
+        updated_at=updated_dt.isoformat(timespec="seconds"),
+        updated_at_ts=updated_dt.timestamp(),
+        summary=document_summary(description, abstract, body),
     )
     document.l0 = build_l0(document)
     document.l1 = build_l1(document)
@@ -588,54 +778,47 @@ def _contains_symlink(path: Path, root: Path) -> bool:
     return False
 
 
-def discover_sources(wiki_root: Path) -> list[SourceFile]:
+def _iter_bundle_markdown(wiki_root: Path) -> tuple[list[SourceFile], list[SourceFile]]:
+    """Single-pass directory walk collecting concept sources and reserved index/log files."""
     root = wiki_root.resolve(strict=True)
+    root_str = str(root)
+    prefix_len = len(root_str) + (0 if root_str.endswith(os.sep) else 1)
     sources: list[SourceFile] = []
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        directory_path = Path(directory)
+    reserved: list[SourceFile] = []
+    for directory, dirnames, filenames in os.walk(root_str, followlinks=False):
         dirnames[:] = sorted(
             name
             for name in dirnames
-            if not name.startswith(".") and not (directory_path / name).is_symlink()
+            if not name.startswith(".") and not os.path.islink(os.path.join(directory, name))
         )
         for filename in sorted(filenames):
-            path = directory_path / filename
-            if filename in RESERVED_MARKDOWN or filename.startswith(".") or path.suffix.lower() != ".md":
+            if filename.startswith("."):
                 continue
-            if path.is_symlink() or not path.is_file():
+            is_reserved = filename in RESERVED_MARKDOWN
+            if not is_reserved and not filename.lower().endswith(".md"):
                 continue
-            resolved = path.resolve(strict=True)
+            full_path = os.path.join(directory, filename)
             try:
-                relative = resolved.relative_to(root).as_posix()
-            except ValueError as exc:
-                raise ValueError(f"Wiki path escapes root: {path}") from exc
-            stat = resolved.stat()
-            sources.append(SourceFile(resolved, relative, stat.st_mtime_ns, stat.st_size))
-    return sources
+                st = os.lstat(full_path)
+            except OSError:
+                continue
+            if os.path.islink(full_path) or not (st.st_mode & 0o100000):
+                continue
+            relative = full_path[prefix_len:].replace(os.sep, "/")
+            entry = SourceFile(Path(full_path), relative, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
+            if is_reserved:
+                reserved.append(entry)
+            else:
+                sources.append(entry)
+    return sources, reserved
+
+
+def discover_sources(wiki_root: Path) -> list[SourceFile]:
+    return _iter_bundle_markdown(wiki_root)[0]
 
 
 def discover_reserved_files(wiki_root: Path) -> list[SourceFile]:
-    root = wiki_root.resolve(strict=True)
-    sources: list[SourceFile] = []
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        directory_path = Path(directory)
-        dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if not name.startswith(".") and not (directory_path / name).is_symlink()
-        )
-        for filename in sorted(filenames):
-            path = directory_path / filename
-            if filename not in RESERVED_MARKDOWN or path.is_symlink():
-                continue
-            resolved = path.resolve(strict=True)
-            try:
-                relative = resolved.relative_to(root).as_posix()
-            except ValueError as exc:
-                raise ValueError(f"Wiki path escapes root: {path}") from exc
-            stat = resolved.stat()
-            sources.append(SourceFile(resolved, relative, stat.st_mtime_ns, stat.st_size))
-    return sources
+    return _iter_bundle_markdown(wiki_root)[1]
 
 
 def validate_wiki(wiki_root: Path) -> dict[str, Any]:
@@ -728,8 +911,18 @@ def create_schema(connection: sqlite3.Connection) -> None:
             l1 TEXT NOT NULL,
             headings_json TEXT NOT NULL,
             searchable_extra TEXT NOT NULL,
-            body_text TEXT NOT NULL
+            body_text TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT '',
+            updated_at_ts REAL NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '',
+            len_title INTEGER NOT NULL DEFAULT 0,
+            len_aliases INTEGER NOT NULL DEFAULT 0,
+            len_metadata INTEGER NOT NULL DEFAULT 0,
+            len_headings INTEGER NOT NULL DEFAULT 0,
+            len_body INTEGER NOT NULL DEFAULT 0,
+            len_path INTEGER NOT NULL DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS documents_updated_at_ts ON documents(updated_at_ts DESC);
         CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
             document_id UNINDEXED,
             title,
@@ -740,6 +933,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             path,
             tokenize='unicode61'
         );
+        CREATE VIRTUAL TABLE IF NOT EXISTS search_vocab USING fts5vocab(search, row);
         """
     )
 
@@ -774,17 +968,32 @@ def _sources_fresh(path: Path, config: Config, wiki_root: Path) -> bool:
     try:
         with connect(path, read_only=True) as connection:
             values = _metadata(connection)
-            return (
-                json.loads(values.get("fingerprints", "null")) == _fingerprints(wiki_root)
-                and values.get("config") == config.serialized()
-                and values.get("wiki_root") == str(wiki_root.resolve())
-            )
+            if (
+                values.get("config") != config.serialized()
+                or values.get("wiki_root") != str(wiki_root.resolve())
+            ):
+                return False
+            previous_fps = json.loads(values.get("fingerprints", "null")) or {}
+            previous_stats = json.loads(values.get("stat_signatures", "null")) or {}
+            raw_synced = values.get("synced_at_ns")
+            synced_at_ns = int(raw_synced) if raw_synced and raw_synced.isdigit() else None
+            current_fps, _ = _resolve_fingerprints(wiki_root, previous_fps, previous_stats, synced_at_ns)
+            return previous_fps == current_fps
     except sqlite3.Error:
         return False
 
 
 def _upsert_document(connection: sqlite3.Connection, document: Document) -> None:
     row = connection.execute("SELECT id FROM documents WHERE path = ?", (document.source.relative,)).fetchone()
+    metadata_text = " ".join(
+        [document.description, document.abstract, *document.tags, *document.keywords, document.concept_type, *document.configured_search]
+    )
+    toks_title = index_tokens(document.title)
+    toks_aliases = index_tokens(" ".join(document.aliases))
+    toks_metadata = index_tokens(metadata_text)
+    toks_headings = index_tokens(" ".join(document.headings))
+    toks_body = index_tokens(document.body)
+    toks_path = index_tokens(document.source.relative)
     values = (
         document.concept_type,
         document.title,
@@ -804,6 +1013,15 @@ def _upsert_document(connection: sqlite3.Connection, document: Document) -> None
         json.dumps(document.headings, ensure_ascii=False),
         "\n".join(document.configured_search),
         document.body,
+        document.updated_at,
+        document.updated_at_ts,
+        document.summary,
+        len(toks_title),
+        len(toks_aliases),
+        len(toks_metadata),
+        len(toks_headings),
+        len(toks_body),
+        len(toks_path),
     )
     if row:
         document_id = int(row["id"])
@@ -811,33 +1029,33 @@ def _upsert_document(connection: sqlite3.Connection, document: Document) -> None
         connection.execute(
             """UPDATE documents SET concept_type=?, title=?, description=?, abstract=?, tags_json=?,
             keywords_json=?, aliases_json=?, status=?, verified=?, stale_after=?, generated_json=?,
-            mtime_ns=?, size=?, l0=?, l1=?, headings_json=?, searchable_extra=?, body_text=? WHERE id=?""",
+            mtime_ns=?, size=?, l0=?, l1=?, headings_json=?, searchable_extra=?, body_text=?,
+            updated_at=?, updated_at_ts=?, summary=?, len_title=?, len_aliases=?, len_metadata=?,
+            len_headings=?, len_body=?, len_path=? WHERE id=?""",
             (*values, document_id),
         )
     else:
         cursor = connection.execute(
             """INSERT INTO documents(path, concept_type, title, description, abstract, tags_json,
             keywords_json, aliases_json, status, verified, stale_after, generated_json, mtime_ns,
-            size, l0, l1, headings_json, searchable_extra, body_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            size, l0, l1, headings_json, searchable_extra, body_text, updated_at, updated_at_ts,
+            summary, len_title, len_aliases, len_metadata, len_headings, len_body, len_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (document.source.relative, *values),
         )
         document_id = int(cursor.lastrowid)
-    metadata_text = " ".join(
-        [document.description, document.abstract, *document.tags, *document.keywords, document.concept_type, *document.configured_search]
-    )
     connection.execute(
         """INSERT INTO search(rowid, document_id, title, aliases, metadata, headings, body, path)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             document_id,
             document_id,
-            search_document(document.title),
-            search_document(" ".join(document.aliases)),
-            search_document(metadata_text),
-            search_document(" ".join(document.headings)),
-            search_document(document.body),
-            search_document(document.source.relative),
+            " ".join(toks_title),
+            " ".join(toks_aliases),
+            " ".join(toks_metadata),
+            " ".join(toks_headings),
+            " ".join(toks_body),
+            " ".join(toks_path),
         ),
     )
 
@@ -870,28 +1088,75 @@ def sync_index(wiki_root: Path) -> dict[str, Any]:
 
 def _fingerprints(root: Path) -> dict[str, str]:
     # Include assets and navigation: edits can change whether a file is a concept.
+    sources, reserved = _iter_bundle_markdown(root)
     return {
         item.relative: hashlib.sha256(item.path.read_bytes()).hexdigest()
-        for item in (*discover_sources(root), *discover_reserved_files(root))
+        for item in (*sources, *reserved)
     }
+
+
+def _resolve_fingerprints(
+    root: Path,
+    previous_fps: dict[str, str] | None = None,
+    previous_stats: dict[str, list[int]] | None = None,
+    synced_at_ns: int | None = None,
+) -> tuple[dict[str, str], dict[str, list[int]]]:
+    """Stat-first change detection with a git-style racy-stat window for coarse filesystem ticks."""
+    prev_fps = previous_fps or {}
+    prev_stats = previous_stats or {}
+    racy_cutoff = (synced_at_ns - RACY_STAT_WINDOW_NS) if synced_at_ns is not None else None
+    fingerprints: dict[str, str] = {}
+    stat_signatures: dict[str, list[int]] = {}
+    sources, reserved = _iter_bundle_markdown(root)
+    for item in (*sources, *reserved):
+        sig = [item.mtime_ns, item.ctime_ns, item.size, item.ino]
+        stat_signatures[item.relative] = sig
+        newest_ns = max(item.mtime_ns, item.ctime_ns)
+        if (
+            racy_cutoff is not None
+            and item.relative in prev_fps
+            and prev_stats.get(item.relative) == sig
+            and newest_ns < racy_cutoff
+        ):
+            fingerprints[item.relative] = prev_fps[item.relative]
+        else:
+            fingerprints[item.relative] = hashlib.sha256(item.path.read_bytes()).hexdigest()
+    return fingerprints, stat_signatures
 
 
 def _sync_locked(root: Path, *, checking_read: bool = False) -> dict[str, Any]:
     runtime, database, _ = runtime_paths(root)
-    fingerprints = _fingerprints(root)
     reusable = db_is_usable(database, check_integrity=not checking_read)
-    previous = {}
+    previous: dict[str, str] = {}
+    previous_stats: dict[str, list[int]] = {}
+    synced_at_ns: int | None = None
+    meta: dict[str, str] = {}
+    current_config = load_config(root)
     if reusable:
         with connect(database, read_only=True) as current:
             meta = _metadata(current)
-            if meta.get("wiki_root") == str(root) and meta.get("config") == load_config(root).serialized():
-                previous = json.loads(meta.get("fingerprints", "null"))
-                if previous == fingerprints:
-                    count = current.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-                    return dict(schema_version=SCHEMA_VERSION, wiki_root=str(root), index_path=str(database),
-                                exists=True, fresh=True, built_at=meta["built_at"], documents=count,
-                                source_documents=count, changed=0, removed=0)
-                previous = previous or {}
+            if meta.get("wiki_root") == str(root) and meta.get("config") == current_config.serialized():
+                previous = json.loads(meta.get("fingerprints", "null")) or {}
+                previous_stats = json.loads(meta.get("stat_signatures", "null")) or {}
+                raw_synced = meta.get("synced_at_ns")
+                synced_at_ns = int(raw_synced) if raw_synced and raw_synced.isdigit() else None
+    sync_started_ns = time.time_ns()
+    fingerprints, stat_signatures = _resolve_fingerprints(root, previous, previous_stats, synced_at_ns)
+    if reusable and meta.get("wiki_root") == str(root) and meta.get("config") == current_config.serialized() and previous == fingerprints:
+        with connect(database, read_only=True) as current:
+            count = current.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        return dict(
+            schema_version=SCHEMA_VERSION,
+            wiki_root=str(root),
+            index_path=str(database),
+            exists=True,
+            fresh=True,
+            built_at=meta["built_at"],
+            documents=count,
+            source_documents=count,
+            changed=0,
+            removed=0,
+        )
     if checking_read and reusable:
         reusable = db_is_usable(database)
     old_snapshot = {}
@@ -945,6 +1210,8 @@ def _sync_locked(root: Path, *, checking_read: bool = False) -> dict[str, Any]:
                 (
                     ("index_schema_version", INDEX_SCHEMA_VERSION),
                     ("fingerprints", json.dumps(fingerprints, sort_keys=True)),
+                    ("stat_signatures", json.dumps(stat_signatures, sort_keys=True)),
+                    ("synced_at_ns", str(sync_started_ns)),
                     ("schema_version", str(SCHEMA_VERSION)),
                     ("built_at", datetime.now().astimezone().isoformat(timespec="seconds")),
                     ("wiki_root", str(root.resolve())),
@@ -960,7 +1227,8 @@ def _sync_locked(root: Path, *, checking_read: bool = False) -> dict[str, Any]:
                 connection.execute("VACUUM")
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("new index failed SQLite integrity_check")
-        if _fingerprints(root) != fingerprints or config != load_config(root):
+        rechecked_fps, _ = _resolve_fingerprints(root, fingerprints, stat_signatures, sync_started_ns)
+        if rechecked_fps != fingerprints or config != load_config(root):
             raise ValueError("bundle changed during indexing, retry")
         os.chmod(temporary, 0o600)
         os.replace(temporary, database)
@@ -1035,63 +1303,182 @@ def is_stale(value: str, now: datetime | None = None, *, v03: bool = False) -> b
     return parsed <= current
 
 
-def _lexical_score(row: sqlite3.Row, query: str, tokens: list[str], *, weigh_coverage: bool = False) -> tuple[float, list[str], bool]:
-    weights = {"title": 0.72, "aliases": 0.68, "metadata": 0.42, "headings": 0.25, "body": 0.10, "path": 0.08}
-    wanted = set(tokens)
-    covered = set()
-    score = 0.0
+def _term_in_query(term: str, normalized_query: str) -> bool:
+    if not term:
+        return False
+    if term.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", normalized_query) is not None
+    return term in normalized_query
+
+
+def _bm25f_score(
+    row: sqlite3.Row,
+    query: str,
+    active_tokens: list[tuple[str, str]],
+    token_idf: dict[str, float],
+    total_idf: float,
+    seg_ids: dict[str, int],
+    total_segs: int,
+    avg_lens: dict[str, float],
+    phrases: list[str],
+    now_ts: float,
+) -> tuple[float, list[str], bool]:
+    field_cfg = {
+        "title": (4.0, 0.35),
+        "aliases": (3.8, 0.30),
+        "metadata": (2.5, 0.35),
+        "headings": (2.0, 0.35),
+        "body": (1.5, 0.25),
+        "path": (1.4, 0.30),
+    }
+    k1 = 1.0
+    pseudo_tf: dict[str, float] = {}
     reasons: list[str] = []
     strong = False
-    for field, weight in weights.items():
-        matched = wanted.intersection(row["terms_" + field].split())
-        if not matched:
+    body_segs: set[int] = set()
+    body_tok_cnt = 0
+
+    for field, (weight_f, b_f) in field_cfg.items():
+        field_terms = row["terms_" + field]
+        if not field_terms:
             continue
-        covered.update(matched)
-        coverage = len(matched) / max(1, len(wanted))
-        score += weight * min(1.0, coverage * 2.0)
-        reasons.append(field)
-        if field in {"title", "aliases", "metadata", "headings"}:
-            strong = True
-        elif field == "body" and len(matched) >= 2 and coverage >= 0.20:
-            strong = True
+        padded = f" {field_terms} "
+        field_len = int(row["len_" + field]) or 1
+        denom = 1.0 - b_f + b_f * (field_len / avg_lens[field])
+        field_hit = False
+        for tok, needle in active_tokens:
+            tf = padded.count(needle)
+            if tf:
+                field_hit = True
+                pseudo_tf[tok] = pseudo_tf.get(tok, 0.0) + weight_f * (tf / denom)
+                if field == "body":
+                    body_segs.add(seg_ids[tok])
+                    body_tok_cnt += 1
+        if field_hit:
+            reasons.append(field)
+            if field in {"title", "aliases", "metadata", "headings", "path"}:
+                strong = True
+
+    if not pseudo_tf:
+        return 0.0, [], False
+
+    bm25f_raw = 0.0
+    matched_idf = 0.0
+    for tok, ptf in pseudo_tf.items():
+        weight = token_idf[tok]
+        matched_idf += weight
+        bm25f_raw += weight * (ptf / (ptf + k1))
+
+    score = bm25f_raw / total_idf
+    idf_cov = matched_idf / total_idf
+
+    if (
+        len(body_segs) >= 2
+        or (total_segs == 1 and idf_cov >= 0.50)
+        or (body_tok_cnt >= 2 and (idf_cov >= 0.20 or body_tok_cnt / max(1, len(token_idf)) >= 0.25))
+    ):
+        strong = True
+
     normalized_query = normalize_space(query).lower()
     title = normalize_space(row["title"]).lower()
     aliases = [normalize_space(item).lower() for item in json.loads(row["aliases_json"])]
     exact = normalized_query == title or normalized_query in aliases
-    contained = (title and title in normalized_query) or any(alias and alias in normalized_query for alias in aliases)
+    contained = _term_in_query(title, normalized_query) or any(_term_in_query(alias, normalized_query) for alias in aliases)
     if exact:
         score += 2.0
         reasons.append("exact-title-or-alias")
         strong = True
     elif contained:
-        score += 1.0
+        score += 0.9 * max(0.25, idf_cov)
         reasons.append("title-or-alias-phrase")
         strong = True
-    phrase_fields = {
-        "title": title,
-        "aliases": "\n".join(aliases),
-        "metadata": "\n".join(
-            [
-                row["description"].lower(),
-                row["abstract"].lower(),
-                row["searchable_extra"].lower(),
-            ]
-        ),
-        "body": row["body_text"].lower(),
-    }
-    phrase_weights = {"title": 0.40, "aliases": 0.40, "metadata": 0.25, "body": 0.20}
-    for phrase in query_phrases(query):
-        for field in ("title", "aliases", "metadata", "body"):
-            if phrase in phrase_fields[field]:
-                score += phrase_weights[field]
-                reasons.append(f"{field}-phrase")
-                strong = True
-                break
-    # An alias can repeat the same term across fields while missing the requested port.
-    if weigh_coverage and wanted and covered != wanted and not exact:
-        score *= len(covered) / len(wanted)
-        reasons.append("partial-query")
+
+    if phrases:
+        phrase_fields = {
+            "title": title,
+            "aliases": "\n".join(aliases),
+            "metadata": "\n".join(
+                [
+                    row["description"].lower(),
+                    row["abstract"].lower(),
+                    row["searchable_extra"].lower(),
+                ]
+            ),
+            "body": row["body_text"].lower(),
+        }
+        phrase_weights = {"title": 0.30, "aliases": 0.30, "metadata": 0.20, "body": 0.14}
+        phrase_boost = 0.0
+        for phrase in phrases:
+            for field in ("title", "aliases", "metadata", "body"):
+                if phrase in phrase_fields[field]:
+                    phrase_boost += phrase_weights[field]
+                    reasons.append(f"{field}-phrase")
+                    if field != "body" or len(phrase) >= 4 or total_segs <= 2:
+                        strong = True
+                    break
+        if phrase_boost:
+            score += phrase_boost / math.sqrt(len(phrases))
+
+    # Gentle recency decay for dated episodic logs in (0.90, 1.00], keeping semantic/ canonical at 1.00.
+    # Use the episodic path's YYYY/MM/DD event date when present so batch rewrites do not mask old logs.
+    if row["path"].startswith("episodic/"):
+        event_ts = _episodic_event_ts(row["path"], float(row["updated_at_ts"] or 0.0))
+        if event_ts:
+            age_days = max(0.0, (now_ts - event_ts) / 86400.0)
+            decay = EPISODIC_RECENCY_FLOOR + (1.0 - EPISODIC_RECENCY_FLOOR) * math.exp(
+                -math.log(2.0) * age_days / RECENCY_HALF_LIFE_DAYS
+            )
+            score *= decay
+
     return score, reasons, strong
+
+
+def _expand_oov_latin_terms(
+    connection: sqlite3.Connection,
+    q_weights: dict[str, float],
+    seg_ids: dict[str, int],
+    df_map: dict[str, int],
+) -> tuple[dict[str, float], list[str]]:
+    """Expand OOV single Latin tokens (len >= 5) via Damerau-Levenshtein distance <= 1 against corpus vocab."""
+    expanded = dict(q_weights)
+    fuzzy_notes: list[str] = []
+    oov_candidates = [
+        (tok, weight)
+        for tok, weight in q_weights.items()
+        if tok.isascii()
+        and len(tok) >= 5
+        and df_map.get(tok, 0) == 0
+        and re.fullmatch(r"[a-z][a-z0-9]+", tok)
+    ]
+    if not oov_candidates:
+        return expanded, fuzzy_notes
+
+    min_len = min(len(tok) for tok, _ in oov_candidates) - 1
+    max_len = max(len(tok) for tok, _ in oov_candidates) + 1
+    vocab_rows = connection.execute(
+        "SELECT term, doc FROM search_vocab WHERE length(term) BETWEEN ? AND ?",
+        (min_len, max_len),
+    ).fetchall()
+    latin_terms = [
+        (row["term"], int(row["doc"]))
+        for row in vocab_rows
+        if row["term"].isascii() and re.fullmatch(r"[a-z][a-z0-9]+", row["term"])
+    ]
+    for tok, weight in oov_candidates:
+        matches = [
+            (cand, doc_cnt)
+            for cand, doc_cnt in latin_terms
+            if _damerau_levenshtein_le1(tok, cand)
+        ]
+        if not matches:
+            continue
+        matches.sort(key=lambda pair: (-pair[1], pair[0]))
+        for cand, doc_cnt in matches[:3]:
+            expanded[cand] = max(expanded.get(cand, 0.0), weight * 0.85)
+            seg_ids.setdefault(cand, seg_ids[tok])
+            df_map[cand] = doc_cnt
+            fuzzy_notes.append(f"{tok}->{cand}")
+    return expanded, fuzzy_notes
 
 
 def relationship_subjects(query: str) -> tuple[str, ...]:
@@ -1143,22 +1530,53 @@ def query_index(
     trace_level: str = "summary",
     active_prefixes: tuple[str, ...] = (),
     ignore_default_prefixes: bool = False,
+    sort_by: str = "relevance",
+    since_ts: float | None = None,
+    until_ts: float | None = None,
 ) -> dict[str, Any]:
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
-        return _query_locked(root, query, limit, path_prefix, include_journal, concept_type,
-                             include_draft, include_deprecated, trace_level, active_prefixes, ignore_default_prefixes)
+        return _query_locked(
+            root,
+            query,
+            limit,
+            path_prefix,
+            include_journal,
+            concept_type,
+            include_draft,
+            include_deprecated,
+            trace_level,
+            active_prefixes,
+            ignore_default_prefixes,
+            sort_by,
+            since_ts,
+            until_ts,
+        )
 
 
-def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
-                  include_journal: bool, concept_type: str | None, include_draft: bool,
-                  include_deprecated: bool, trace_level: str, active_prefixes: tuple[str, ...],
-                  ignore_default_prefixes: bool) -> dict[str, Any]:
+def _query_locked(
+    root: Path,
+    query: str,
+    limit: int,
+    path_prefix: str | None,
+    include_journal: bool,
+    concept_type: str | None,
+    include_draft: bool,
+    include_deprecated: bool,
+    trace_level: str,
+    active_prefixes: tuple[str, ...],
+    ignore_default_prefixes: bool,
+    sort_by: str = "relevance",
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
     if trace_level not in {"summary", "full"}:
         raise ValueError("trace must be summary or full")
+    if sort_by not in {"relevance", "updated_at"}:
+        raise ValueError(f"invalid sort_by: {sort_by!r}")
     config = load_config(root)
     prefixes = () if ignore_default_prefixes else (active_prefixes or config.default_path_prefixes)
     if path_prefix:
@@ -1166,14 +1584,12 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
     elif include_journal and prefixes and "journal" not in prefixes:
         prefixes += ("journal",)
     _, database, _ = runtime_paths(root)
-    tokens = query_tokens(query)
+    q_weights, seg_ids, long_run_subgrams = weighted_query_tokens(query)
     required_relationship_subjects = relationship_subjects(query)
     trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
+
     filters: list[str] = []
     parameters: list[Any] = []
-    if tokens:
-        filters.append("search MATCH ?")
-        parameters.append(_fts_expression(tokens))
     if prefixes:
         prefix_filter = "(documents.path = ? OR substr(documents.path, 1, ?) = ?)"
         filters.append("(" + " OR ".join(prefix_filter for _ in prefixes) + ")")
@@ -1188,38 +1604,127 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
         filters.append("lower(documents.status) != 'draft'")
     if not include_deprecated:
         filters.append("lower(documents.status) != 'deprecated'")
-    if tokens:
-        source_sql = (
-            "FROM search JOIN documents ON documents.id = search.document_id WHERE "
-            + " AND ".join(filters)
-        )
-    else:
-        source_sql = (
-            "FROM documents LEFT JOIN search ON documents.id = search.document_id WHERE "
-            + " AND ".join(filters)
-            if filters else "FROM documents LEFT JOIN search ON documents.id = search.document_id"
-        )
-    sql = (
-        "SELECT documents.*, search.title AS terms_title, search.aliases AS terms_aliases, "
-        "search.metadata AS terms_metadata, search.headings AS terms_headings, "
-        "search.body AS terms_body, search.path AS terms_path "
-        + source_sql
-    )
+    if since_ts is not None:
+        filters.append("documents.updated_at_ts >= ?")
+        parameters.append(since_ts)
+    if until_ts is not None:
+        filters.append("documents.updated_at_ts <= ?")
+        parameters.append(until_ts)
+
+    now_dt = datetime.now().astimezone()
+    now_ts = now_dt.timestamp()
+    fuzzy_notes: list[str] = []
+    search_terms: list[str] = []
+    token_idf: dict[str, float] = {}
+    total_idf = 1.0
+    avg_lens: dict[str, float] = {}
+    rows: list[sqlite3.Row] = []
+
     with connect(database, read_only=True) as connection:
-        rows = list(connection.execute(sql, parameters))
-    ranked: list[tuple[float, sqlite3.Row, list[str], bool]] = []
+        if q_weights:
+            stats_row = connection.execute(
+                """SELECT COUNT(*) AS n,
+                   AVG(len_title) AS lt, AVG(len_aliases) AS la, AVG(len_metadata) AS lm,
+                   AVG(len_headings) AS lh, AVG(len_body) AS lb, AVG(len_path) AS lp
+                   FROM documents"""
+            ).fetchone()
+            n_docs = int(stats_row["n"]) if stats_row else 0
+            avg_lens = {
+                "title": max(1.0, float(stats_row["lt"] or 1.0)),
+                "aliases": max(1.0, float(stats_row["la"] or 1.0)),
+                "metadata": max(1.0, float(stats_row["lm"] or 1.0)),
+                "headings": max(1.0, float(stats_row["lh"] or 1.0)),
+                "body": max(1.0, float(stats_row["lb"] or 1.0)),
+                "path": max(1.0, float(stats_row["lp"] or 1.0)),
+            }
+            vocab_terms: set[str] = set()
+            for tok in q_weights:
+                parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+                vocab_terms.update(parts if len(parts) > 1 else [tok])
+            df_map: dict[str, int] = {}
+            if vocab_terms:
+                placeholders = ",".join("?" for _ in vocab_terms)
+                for vrow in connection.execute(
+                    f"SELECT term, doc FROM search_vocab WHERE term IN ({placeholders})",
+                    list(vocab_terms),
+                ):
+                    df_map[vrow["term"]] = int(vrow["doc"])
+
+            expanded, fuzzy_notes = _expand_oov_latin_terms(connection, q_weights, seg_ids, df_map)
+            for tok, q_weight in expanded.items():
+                parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+                if len(parts) == 1:
+                    df = df_map.get(tok, 0)
+                else:
+                    df = min((df_map.get(part, 0) for part in parts), default=0)
+                if df > 0:
+                    search_terms.append(tok)
+                elif tok in long_run_subgrams and any(
+                    seg_ids.get(other) == seg_ids.get(tok) and df_map.get(other, 0) > 0
+                    for other in expanded
+                ):
+                    # Skip OOV cross-boundary CJK n-grams inside long runs (>=5 chars) when real terms match.
+                    continue
+                eff_df = max(1, df)
+                idf = math.log(1.0 + (n_docs - eff_df + 0.5) / (eff_df + 0.5))
+                token_idf[tok] = idf * q_weight
+            total_idf = sum(token_idf.values()) or 1.0
+            search_terms = list(dict.fromkeys(search_terms))
+
+            if search_terms:
+                fts_filters = ["search MATCH ?", *filters]
+                fts_params: list[Any] = [_fts_expression(search_terms), *parameters]
+                sql = (
+                    "SELECT documents.*, search.title AS terms_title, search.aliases AS terms_aliases, "
+                    "search.metadata AS terms_metadata, search.headings AS terms_headings, "
+                    "search.body AS terms_body, search.path AS terms_path "
+                    "FROM search JOIN documents ON documents.id = search.document_id WHERE "
+                    + " AND ".join(fts_filters)
+                )
+                rows = list(connection.execute(sql, fts_params))
+        else:
+            where_clause = (" WHERE " + " AND ".join(filters)) if filters else ""
+            order_clause = (
+                " ORDER BY documents.updated_at_ts DESC, documents.path ASC"
+                if sort_by == "updated_at"
+                else " ORDER BY documents.path ASC"
+            )
+            sql = (
+                "SELECT id, path, concept_type, title, description, abstract, tags_json, keywords_json, "
+                "aliases_json, status, verified, stale_after, generated_json, mtime_ns, size, l0, l1, "
+                "headings_json, searchable_extra, '' AS body_text, updated_at, updated_at_ts, summary "
+                "FROM documents" + where_clause + order_clause
+            )
+            rows = list(connection.execute(sql, parameters))
+
+    active_tokens = [(tok, f" {tok} ") for tok in search_terms]
+    phrases = query_phrases(query) if q_weights else []
+    total_segs = len(set(seg_ids.values())) if seg_ids else 0
+
+    ranked: list[tuple[float, float, sqlite3.Row, list[str], bool]] = []
     for row in rows:
         if required_relationship_subjects and any(
             not _row_contains_subject(row, subject) for subject in required_relationship_subjects
         ):
             continue
-        if tokens:
-            lexical, reasons, strong = _lexical_score(row, query, tokens, weigh_coverage=config.v03)
-        else:
-            lexical, reasons, strong = 0.0, [], True
-        stale = is_stale(row["stale_after"], v03=config.v03)
+        stale = is_stale(row["stale_after"], now=now_dt, v03=config.v03)
         if active_prefixes and stale:
             continue
+        if q_weights:
+            lexical, reasons, strong = _bm25f_score(
+                row,
+                query,
+                active_tokens,
+                token_idf,
+                total_idf,
+                seg_ids,
+                total_segs,
+                avg_lens,
+                phrases,
+                now_ts,
+            )
+        else:
+            lexical, reasons, strong = 0.0, [], True
         governance = 0.0
         if row["verified"]:
             governance += 0.08
@@ -1234,12 +1739,19 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
             governance -= 0.30
             reasons.append("deprecated")
         score = lexical + governance
-        if strong or lexical >= 0.20:
-            ranked.append((score, row, reasons, stale))
-    ranked.sort(key=lambda item: (-item[0], item[1]["path"]))
+        if strong or lexical >= 0.35:
+            updated_ts = float(row["updated_at_ts"] or 0.0)
+            tie_ts = _episodic_event_ts(row["path"], updated_ts) if row["path"].startswith("episodic/") else updated_ts
+            ranked.append((score, updated_ts, tie_ts, row, reasons, stale))
+
+    if sort_by == "updated_at":
+        ranked.sort(key=lambda item: (-item[1], item[3]["path"]))
+    else:
+        ranked.sort(key=lambda item: (-round(item[0], 6), -item[2], item[3]["path"]))
+
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
-    for score, row, reasons, stale in ranked[:limit]:
+    for score, updated_ts, _tie_ts, row, reasons, stale in ranked[:limit]:
         status = row["status"]
         if stale:
             warnings.append(f"{row['path']} is stale after {row['stale_after']}")
@@ -1252,15 +1764,23 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
                 "type": row["concept_type"],
                 "description": row["description"],
                 "abstract": row["abstract"],
+                "summary": row["summary"],
+                "updated_at": row["updated_at"],
+                "updated_at_ts": updated_ts,
                 "aliases": json.loads(row["aliases_json"]),
                 "status": status,
                 "recommended_level": "l2",
                 "l0": row["l0"],
                 "l1": row["l1"],
                 "governance": {
-                    "verified": bool(row["verified"]), "stale": stale, "stale_after": row["stale_after"] or None,
-                    **({"trust": ("unverified", "machine-confirmed", "human-reviewed")[row["verified"]]}
-                       if config.v03 else {}),
+                    "verified": bool(row["verified"]),
+                    "stale": stale,
+                    "stale_after": row["stale_after"] or None,
+                    **(
+                        {"trust": ("unverified", "machine-confirmed", "human-reviewed")[row["verified"]]}
+                        if config.v03
+                        else {}
+                    ),
                 },
                 "scores": {"lexical": round(score, 6), "semantic": None},
                 "matched": list(dict.fromkeys(reasons)),
@@ -1268,23 +1788,24 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
         )
     if not results:
         warnings.append("no sufficiently relevant Wiki document found")
-    trace.append(
-        {
-            "stage": "lexical",
-            "tokens": tokens,
-            "candidate_count": len(rows),
-            "path_prefix": prefixes[0] if path_prefix else None,
-            "type": concept_type,
-        }
-    )
-    trace.append({"stage": "rank", "result_count": len(results)})
+    lexical_trace: dict[str, Any] = {
+        "stage": "lexical",
+        "tokens": list(q_weights.keys()),
+        "candidate_count": len(rows),
+        "path_prefix": prefixes[0] if path_prefix else None,
+        "type": concept_type,
+    }
+    if fuzzy_notes:
+        lexical_trace["fuzzy_expanded"] = fuzzy_notes
+    trace.append(lexical_trace)
+    trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked)})
     if trace_level == "full":
         trace.append(
             {
                 "stage": "candidates",
                 "items": [
                     {"path": row["path"], "score": round(score, 6), "matched": reasons}
-                    for score, row, reasons, _ in ranked
+                    for score, _, _, row, reasons, _ in ranked
                 ],
             }
         )
@@ -1292,6 +1813,7 @@ def _query_locked(root: Path, query: str, limit: int, path_prefix: str | None,
         "schema_version": SCHEMA_VERSION,
         "query": query,
         "semantic": None,
+        "total_matched": len(ranked),
         "results": results,
         "warnings": list(dict.fromkeys(warnings)),
         "trace": trace,
