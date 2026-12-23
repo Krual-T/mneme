@@ -590,6 +590,7 @@ def start_mneme_http_server(
             self._log_http(status, urlparse(self.path).path)
 
         def _send_sse(self) -> None:
+            self.close_connection = True
             self.send_response(200)
             self._common_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1075,7 +1076,7 @@ def main() -> None:
     parser.add_argument("--host", default=os.environ.get("MNEME_MCP_HTTP_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MNEME_MCP_HTTP_PORT", "8789")))
     parser.add_argument("--path", default=os.environ.get("MNEME_MCP_HTTP_PATH", "/mcp"))
-    local_port_env = os.environ.get("MNEME_MCP_LOCAL_PORT")
+    local_port_env = (os.environ.get("MNEME_MCP_LOCAL_PORT") or "").strip()
     parser.add_argument("--local-port", type=int, default=int(local_port_env) if local_port_env else None)
     parser.add_argument("--local-path", default=os.environ.get("MNEME_MCP_LOCAL_PATH", "/mneme/mcp"))
     parser.add_argument("--public-origin", default=os.environ.get("MNEME_MCP_PUBLIC_ORIGIN"))
