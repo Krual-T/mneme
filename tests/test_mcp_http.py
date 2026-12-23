@@ -188,7 +188,7 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
         assert status == 200
         listed_tools = json.loads(raw)["result"]["tools"]
         tool_names = [t["name"] for t in listed_tools]
-        assert tool_names == ["mneme_info", "mneme_query", "mneme_read", "mneme_graph", "mneme_validate"]
+        assert tool_names == ["mneme_info", "mneme_search", "mneme_read", "mneme_graph", "mneme_validate"]
         for tool in listed_tools:
             assert tool["annotations"] == {
                 "readOnlyHint": True,
@@ -206,7 +206,7 @@ def test_mneme_mcp_http_oauth_and_tools(tmp_path: Path) -> None:
                     "jsonrpc": "2.0",
                     "id": 3,
                     "method": "tools/call",
-                    "params": {"name": "mneme_query", "arguments": {"query": "Cloudflare"}},
+                    "params": {"name": "mneme_search", "arguments": {"queries": ["Cloudflare", "Tunnel"]}},
                 }
             ).encode(),
         )
@@ -306,7 +306,7 @@ def test_mneme_mcp_http_local_port_and_sse(tmp_path: Path) -> None:
         assert status == 200
         assert [tool["name"] for tool in json.loads(raw)["result"]["tools"]] == [
             "mneme_info",
-            "mneme_query",
+            "mneme_search",
             "mneme_read",
             "mneme_graph",
             "mneme_validate",

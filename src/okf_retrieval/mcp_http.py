@@ -28,9 +28,9 @@ from .mcp_server import (
     _xdg_data_home,
     graph_bundle,
     load_user_config,
-    query_bundle,
     read_bundle,
     resolve_root_info,
+    search_bundle,
 )
 from .okf03 import uri
 
@@ -273,10 +273,10 @@ def _execute_mneme_tool(
             "vault": info.vault,
             "configured_vaults": sorted(cfg.vaults),
         }
-    if name == "mneme_query":
-        return query_bundle(
+    if name == "mneme_search":
+        return search_bundle(
             target,
-            query=arguments.get("query", ""),
+            queries=arguments.get("queries"),
             scope=arguments.get("scope", "all"),
             sort_by=arguments.get("sort_by"),
             since=arguments.get("since"),

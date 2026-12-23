@@ -39,8 +39,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "mneme_query",
-        "description": "Query Mneme memories by relevance or update time.",
+        "name": "mneme_search",
+        "description": "Search Mneme memories by relevance or update time. Pass 1-4 phrasings or bilingual variants for one search intent (fused via RRF and deduplicated), or [] to list recent memories. Use separate parallel calls for unrelated topics.",
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -50,7 +50,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "default": ""},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 4,
+                    "default": [],
+                    "description": "0-4 phrasings or bilingual variants for one search intent; [] lists recent memories.",
+                },
                 "scope": {"type": "string", "enum": ["all", "semantic", "episodic", "archive"], "default": "all"},
                 "sort_by": {"type": "string", "enum": ["relevance", "updated_at"]},
                 "since": {"type": "string"},
@@ -269,23 +275,7 @@ def _timestamp(value: Any) -> datetime | None:
 
 
 def _updated_at(document: core.Document) -> datetime:
-    generated = document.frontmatter.get("generated")
-    if isinstance(generated, dict):
-        parsed = _timestamp(generated.get("at"))
-        if parsed is not None:
-            return parsed
-    verified = document.frontmatter.get("verified")
-    events = verified if isinstance(verified, list) else [verified]
-    timestamps = [
-        parsed
-        for event in events
-        if isinstance(event, dict)
-        for parsed in [_timestamp(event.get("at"))]
-        if parsed is not None
-    ]
-    if timestamps:
-        return max(timestamps)
-    return datetime.fromtimestamp(document.source.path.stat().st_mtime, tz=_local_zone()).astimezone()
+    return core.document_updated_at(document.frontmatter, document.source.mtime_ns)
 
 
 def _age(updated: datetime, now: datetime | None = None) -> str:
@@ -330,8 +320,7 @@ def _load_document(root: Path, requested: str) -> tuple[str, core.Document]:
 
 
 def _summary(document: core.Document) -> str:
-    text = document.description or document.abstract or core.first_excerpt(document.body, 120)
-    return text if len(text) <= 120 else text[:119].rstrip() + "…"
+    return core.document_summary(document.description, document.abstract, document.body)
 
 
 def _scope_options(scope: str) -> tuple[tuple[str, ...], str | None, bool, bool]:
@@ -346,10 +335,13 @@ def _scope_options(scope: str) -> tuple[tuple[str, ...], str | None, bool, bool]
     raise ValueError(f"invalid scope: {scope!r}")
 
 
-def query_bundle(
+MAX_SEARCH_QUERIES = 4
+
+
+def search_bundle(
     target: Path,
     *,
-    query: str = "",
+    queries: list[str] | None = None,
     scope: str = "all",
     sort_by: str | None = None,
     since: str | None = None,
@@ -358,55 +350,59 @@ def query_bundle(
     include_draft: bool = False,
     include_file_path: bool = False,
 ) -> dict[str, Any]:
-    if not isinstance(query, str):
-        raise ValueError("query must be a string")
+    raw_queries = [] if queries is None else queries
+    if not isinstance(raw_queries, list) or any(not isinstance(item, str) for item in raw_queries):
+        raise ValueError("queries must be a list of strings")
+    if len(raw_queries) > MAX_SEARCH_QUERIES:
+        raise ValueError(f"queries must contain at most {MAX_SEARCH_QUERIES} search strings")
+    cleaned_queries = [item.strip() for item in raw_queries if item.strip()]
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 20:
         raise ValueError("limit must be an integer from 1 to 20")
     if sort_by is None:
-        sort_by = "updated_at" if not query.strip() else "relevance"
+        sort_by = "updated_at" if not cleaned_queries else "relevance"
     if sort_by not in {"relevance", "updated_at"}:
         raise ValueError(f"invalid sort_by: {sort_by!r}")
     since_at = _parse_bound(since)
     until_at = _parse_bound(until, upper=True)
     active, path_prefix, include_deprecated, include_history_drafts = _scope_options(scope)
-    result = core.query_index(
+    result = core.search_index(
         target,
-        query,
-        limit=100000,
+        cleaned_queries,
+        limit=limit,
         active_prefixes=active,
         path_prefix=path_prefix,
         include_deprecated=include_deprecated,
         include_draft=include_history_drafts or include_draft,
         ignore_default_prefixes=False,
+        sort_by=sort_by,
+        since_ts=since_at.timestamp() if since_at is not None else None,
+        until_ts=until_at.timestamp() if until_at is not None else None,
     )
-    matches: list[tuple[dict[str, Any], datetime]] = []
+    now = datetime.now().astimezone()
+    local_tz = _local_zone()
+    items: list[dict[str, Any]] = []
     for hit in result["results"]:
-        relative, document = _load_document(target, hit["path"])
-        updated = _updated_at(document)
-        if since_at is not None and updated < since_at:
-            continue
-        if until_at is not None and updated > until_at:
-            continue
-        stale = core.is_stale(document.stale_after, v03=True)
+        relative = hit["path"]
+        updated_ts = float(hit.get("updated_at_ts") or 0.0)
+        updated_dt = datetime.fromtimestamp(updated_ts, tz=local_tz).astimezone()
+        governance = hit.get("governance") or {}
         item: dict[str, Any] = {
             "path": uri(relative),
-            "title": document.title,
-            "summary": _summary(document),
-            "type": document.concept_type,
-            "updated_at": updated.isoformat(timespec="seconds"),
-            "age": _age(updated),
-            "trust": document.trust or "unverified",
-            "stale": stale,
+            "title": hit["title"],
+            "summary": hit.get("summary") or "",
+            "type": hit["type"],
+            "updated_at": hit.get("updated_at") or updated_dt.isoformat(timespec="seconds"),
+            "age": _age(updated_dt, now=now),
+            "trust": governance.get("trust") or "unverified",
+            "stale": bool(governance.get("stale")),
         }
         if include_file_path:
-            item["file_path"] = str(document.source.path.resolve())
-        matches.append((item, updated))
-    if sort_by == "updated_at":
-        matches.sort(key=lambda pair: (-pair[1].timestamp(), pair[0]["path"]))
-    items = [item for item, _ in matches[:limit]]
+            item["file_path"] = str((target / relative).resolve())
+        items.append(item)
+    total_matched = int(result.get("total_matched", len(items)))
     return {
-        "total_matched": len(matches),
-        "truncated": len(matches) > limit,
+        "total_matched": total_matched,
+        "truncated": total_matched > limit,
         "items": items,
         "warnings": result["warnings"],
     }
@@ -532,6 +528,7 @@ def graph_bundle(target: Path, path: str) -> dict[str, Any]:
 def make_server(root: Path | None = None):
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
+    from pydantic import Field
 
     fixed_root = _validate_bundle(root) if root is not None else None
     server = FastMCP("mneme")
@@ -563,8 +560,12 @@ def make_server(root: Path | None = None):
         return {"root": str(info.path), "source": info.source, "vault": info.vault, "configured_vaults": sorted(cfg.vaults)}
 
     @server.tool(annotations=read_only)
-    async def mneme_query(
-        query: str = "",
+    async def mneme_search(
+        queries: list[str] = Field(
+            default_factory=list,
+            max_length=MAX_SEARCH_QUERIES,
+            description="0-4 phrasings or bilingual variants for one search intent (fused via RRF and deduplicated); [] lists recent memories. Use separate parallel calls for unrelated topics.",
+        ),
         scope: Literal["all", "semantic", "episodic", "archive"] = "all",
         sort_by: Literal["relevance", "updated_at"] | None = None,
         since: str | None = None,
@@ -575,10 +576,11 @@ def make_server(root: Path | None = None):
         vault: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
+        """Search Mneme memories by relevance or update time. Pass 1-4 phrasings for one intent (fused via RRF), or [] to list recent memories."""
         target = (await active_root(ctx, vault=vault)).path
-        return query_bundle(
+        return search_bundle(
             target,
-            query=query,
+            queries=queries,
             scope=scope,
             sort_by=sort_by,
             since=since,
