@@ -27,6 +27,7 @@ SECTION_EXCERPT_LIMIT = 320
 RACY_STAT_WINDOW_NS = 2_000_000_000
 RECENCY_HALF_LIFE_DAYS = 45.0
 EPISODIC_RECENCY_FLOOR = 0.90
+RRF_K = 60
 LATIN_RE = re.compile(r"[a-z0-9]+(?:[._+:/-][a-z0-9]+)*", re.IGNORECASE)
 LATIN_SPLIT_RE = re.compile(r"[._+:/-]+")
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
@@ -1517,6 +1518,403 @@ def _safe_filter_path(value: str, field: str) -> str:
     return path.as_posix()
 
 
+def search_index(
+    wiki_root: Path,
+    queries: list[str] | tuple[str, ...],
+    *,
+    limit: int = 5,
+    path_prefix: str | None = None,
+    include_journal: bool = False,
+    concept_type: str | None = None,
+    include_draft: bool = False,
+    include_deprecated: bool = False,
+    trace_level: str = "summary",
+    active_prefixes: tuple[str, ...] = (),
+    ignore_default_prefixes: bool = False,
+    sort_by: str = "relevance",
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+) -> dict[str, Any]:
+    cleaned = [q.strip() for q in queries if q.strip()]
+    root = discover_wiki_root(explicit=wiki_root)
+    with bundle_lock(root):
+        _sync_locked(root, checking_read=True)
+        if len(cleaned) <= 1:
+            return _query_locked(
+                root,
+                cleaned[0] if cleaned else "",
+                limit,
+                path_prefix,
+                include_journal,
+                concept_type,
+                include_draft,
+                include_deprecated,
+                trace_level,
+                active_prefixes,
+                ignore_default_prefixes,
+                sort_by,
+                since_ts,
+                until_ts,
+            )
+        return _search_multi_locked(
+            root,
+            cleaned,
+            limit,
+            path_prefix,
+            include_journal,
+            concept_type,
+            include_draft,
+            include_deprecated,
+            trace_level,
+            active_prefixes,
+            ignore_default_prefixes,
+            sort_by,
+            since_ts,
+            until_ts,
+        )
+
+
+def _rank_single_query(
+    connection: sqlite3.Connection,
+    config: Config,
+    query: str,
+    filters: list[str],
+    parameters: list[Any],
+    active_prefixes: tuple[str, ...],
+    stats_row: sqlite3.Row | None,
+    now_dt: datetime,
+    now_ts: float,
+    sort_by: str,
+) -> tuple[list[tuple[float, float, float, sqlite3.Row, list[str], bool]], int, list[str], list[str]]:
+    q_weights, seg_ids, long_run_subgrams = weighted_query_tokens(query)
+    required_relationship_subjects = relationship_subjects(query)
+    fuzzy_notes: list[str] = []
+    search_terms: list[str] = []
+    token_idf: dict[str, float] = {}
+    total_idf = 1.0
+    avg_lens: dict[str, float] = {}
+    rows: list[sqlite3.Row] = []
+
+    if q_weights:
+        n_docs = int(stats_row["n"]) if stats_row else 0
+        avg_lens = {
+            "title": max(1.0, float((stats_row["lt"] if stats_row else 1.0) or 1.0)),
+            "aliases": max(1.0, float((stats_row["la"] if stats_row else 1.0) or 1.0)),
+            "metadata": max(1.0, float((stats_row["lm"] if stats_row else 1.0) or 1.0)),
+            "headings": max(1.0, float((stats_row["lh"] if stats_row else 1.0) or 1.0)),
+            "body": max(1.0, float((stats_row["lb"] if stats_row else 1.0) or 1.0)),
+            "path": max(1.0, float((stats_row["lp"] if stats_row else 1.0) or 1.0)),
+        }
+        vocab_terms: set[str] = set()
+        for tok in q_weights:
+            parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+            vocab_terms.update(parts if len(parts) > 1 else [tok])
+        df_map: dict[str, int] = {}
+        if vocab_terms:
+            placeholders = ",".join("?" for _ in vocab_terms)
+            for vrow in connection.execute(
+                f"SELECT term, doc FROM search_vocab WHERE term IN ({placeholders})",
+                list(vocab_terms),
+            ):
+                df_map[vrow["term"]] = int(vrow["doc"])
+
+        expanded, fuzzy_notes = _expand_oov_latin_terms(connection, q_weights, seg_ids, df_map)
+        for tok, q_weight in expanded.items():
+            parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
+            if len(parts) == 1:
+                df = df_map.get(tok, 0)
+            else:
+                df = min((df_map.get(part, 0) for part in parts), default=0)
+            if df > 0:
+                search_terms.append(tok)
+            elif tok in long_run_subgrams and any(
+                seg_ids.get(other) == seg_ids.get(tok) and df_map.get(other, 0) > 0
+                for other in expanded
+            ):
+                continue
+            eff_df = max(1, df)
+            idf = math.log(1.0 + (n_docs - eff_df + 0.5) / (eff_df + 0.5))
+            token_idf[tok] = idf * q_weight
+        total_idf = sum(token_idf.values()) or 1.0
+        search_terms = list(dict.fromkeys(search_terms))
+
+        if search_terms:
+            fts_filters = ["search MATCH ?", *filters]
+            fts_params: list[Any] = [_fts_expression(search_terms), *parameters]
+            sql = (
+                "SELECT documents.*, search.title AS terms_title, search.aliases AS terms_aliases, "
+                "search.metadata AS terms_metadata, search.headings AS terms_headings, "
+                "search.body AS terms_body, search.path AS terms_path "
+                "FROM search JOIN documents ON documents.id = search.document_id WHERE "
+                + " AND ".join(fts_filters)
+            )
+            rows = list(connection.execute(sql, fts_params))
+    else:
+        where_clause = (" WHERE " + " AND ".join(filters)) if filters else ""
+        order_clause = (
+            " ORDER BY documents.updated_at_ts DESC, documents.path ASC"
+            if sort_by == "updated_at"
+            else " ORDER BY documents.path ASC"
+        )
+        sql = (
+            "SELECT id, path, concept_type, title, description, abstract, tags_json, keywords_json, "
+            "aliases_json, status, verified, stale_after, generated_json, mtime_ns, size, l0, l1, "
+            "headings_json, searchable_extra, '' AS body_text, updated_at, updated_at_ts, summary "
+            "FROM documents" + where_clause + order_clause
+        )
+        rows = list(connection.execute(sql, parameters))
+
+    active_tokens = [(tok, f" {tok} ") for tok in search_terms]
+    phrases = query_phrases(query) if q_weights else []
+    total_segs = len(set(seg_ids.values())) if seg_ids else 0
+
+    ranked: list[tuple[float, float, float, sqlite3.Row, list[str], bool]] = []
+    for row in rows:
+        if required_relationship_subjects and any(
+            not _row_contains_subject(row, subject) for subject in required_relationship_subjects
+        ):
+            continue
+        stale = is_stale(row["stale_after"], now=now_dt, v03=config.v03)
+        if active_prefixes and stale:
+            continue
+        if q_weights:
+            lexical, reasons, strong = _bm25f_score(
+                row,
+                query,
+                active_tokens,
+                token_idf,
+                total_idf,
+                seg_ids,
+                total_segs,
+                avg_lens,
+                phrases,
+                now_ts,
+            )
+        else:
+            lexical, reasons, strong = 0.0, [], True
+        governance = 0.0
+        if row["verified"]:
+            governance += 0.08
+            reasons.append("verified")
+        if stale:
+            governance -= 0.22
+            reasons.append("stale")
+        if row["status"].lower() == "draft":
+            governance -= 0.12
+            reasons.append("draft")
+        if row["status"].lower() == "deprecated":
+            governance -= 0.30
+            reasons.append("deprecated")
+        score = lexical + governance
+        if strong or lexical >= 0.35:
+            updated_ts = float(row["updated_at_ts"] or 0.0)
+            tie_ts = _episodic_event_ts(row["path"], updated_ts) if row["path"].startswith("episodic/") else updated_ts
+            ranked.append((score, updated_ts, tie_ts, row, reasons, stale))
+
+    if sort_by == "updated_at":
+        ranked.sort(key=lambda item: (-item[1], item[3]["path"]))
+    else:
+        ranked.sort(key=lambda item: (-round(item[0], 6), -item[2], item[3]["path"]))
+
+    return ranked, len(rows), list(q_weights.keys()), fuzzy_notes
+
+
+def _build_query_filters(
+    config: Config,
+    prefixes: tuple[str, ...],
+    concept_type: str | None,
+    include_draft: bool,
+    include_deprecated: bool,
+    since_ts: float | None,
+    until_ts: float | None,
+) -> tuple[list[str], list[Any]]:
+    filters: list[str] = []
+    parameters: list[Any] = []
+    if prefixes:
+        prefix_filter = "(documents.path = ? OR substr(documents.path, 1, ?) = ?)"
+        filters.append("(" + " OR ".join(prefix_filter for _ in prefixes) + ")")
+        for prefix in prefixes:
+            parameters.extend((prefix, len(prefix) + 1, prefix + "/"))
+    if concept_type:
+        filters.append("documents.concept_type = ?")
+        parameters.append(concept_type)
+    if config.v03:
+        filters.append("documents.status IN ('stable', 'draft', 'deprecated')")
+    if not include_draft:
+        filters.append("lower(documents.status) != 'draft'")
+    if not include_deprecated:
+        filters.append("lower(documents.status) != 'deprecated'")
+    if since_ts is not None:
+        filters.append("documents.updated_at_ts >= ?")
+        parameters.append(since_ts)
+    if until_ts is not None:
+        filters.append("documents.updated_at_ts <= ?")
+        parameters.append(until_ts)
+    return filters, parameters
+
+
+def _format_ranked_results(
+    ranked_slice: list[tuple[float, float, float, sqlite3.Row, list[str], bool]],
+    config: Config,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    results: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for score, updated_ts, _tie_ts, row, reasons, stale in ranked_slice:
+        status = row["status"]
+        if stale:
+            warnings.append(f"{row['path']} is stale after {row['stale_after']}")
+        if status.lower() in {"draft", "deprecated"}:
+            warnings.append(f"{row['path']} is a {status.lower()} document")
+        results.append(
+            {
+                "path": row["path"],
+                "title": row["title"],
+                "type": row["concept_type"],
+                "description": row["description"],
+                "abstract": row["abstract"],
+                "summary": row["summary"],
+                "updated_at": row["updated_at"],
+                "updated_at_ts": updated_ts,
+                "aliases": json.loads(row["aliases_json"]),
+                "status": status,
+                "recommended_level": "l2",
+                "l0": row["l0"],
+                "l1": row["l1"],
+                "governance": {
+                    "verified": bool(row["verified"]),
+                    "stale": stale,
+                    "stale_after": row["stale_after"] or None,
+                    **(
+                        {"trust": ("unverified", "machine-confirmed", "human-reviewed")[row["verified"]]}
+                        if config.v03
+                        else {}
+                    ),
+                },
+                "scores": {"lexical": round(score, 6), "semantic": None},
+                "matched": list(dict.fromkeys(reasons)),
+            }
+        )
+    if not results:
+        warnings.append("no sufficiently relevant Wiki document found")
+    return results, list(dict.fromkeys(warnings))
+
+
+def _search_multi_locked(
+    root: Path,
+    queries: list[str],
+    limit: int,
+    path_prefix: str | None,
+    include_journal: bool,
+    concept_type: str | None,
+    include_draft: bool,
+    include_deprecated: bool,
+    trace_level: str,
+    active_prefixes: tuple[str, ...],
+    ignore_default_prefixes: bool,
+    sort_by: str = "relevance",
+    since_ts: float | None = None,
+    until_ts: float | None = None,
+) -> dict[str, Any]:
+    if limit < 1:
+        raise ValueError("limit must be at least 1")
+    if trace_level not in {"summary", "full"}:
+        raise ValueError("trace must be summary or full")
+    if sort_by not in {"relevance", "updated_at"}:
+        raise ValueError(f"invalid sort_by: {sort_by!r}")
+    config = load_config(root)
+    prefixes = () if ignore_default_prefixes else (active_prefixes or config.default_path_prefixes)
+    if path_prefix:
+        prefixes = (_safe_filter_path(path_prefix, "path-prefix"),)
+    elif include_journal and prefixes and "journal" not in prefixes:
+        prefixes += ("journal",)
+    _, database, _ = runtime_paths(root)
+    filters, parameters = _build_query_filters(
+        config, prefixes, concept_type, include_draft, include_deprecated, since_ts, until_ts
+    )
+    now_dt = datetime.now().astimezone()
+    now_ts = now_dt.timestamp()
+    trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
+
+    # Fuse per-query relevance rankings with Reciprocal Rank Fusion (RRF, k=60) and deduplicate by path.
+    fused_by_path: dict[str, dict[str, Any]] = {}
+    sub_traces: list[dict[str, Any]] = []
+    with connect(database, read_only=True) as connection:
+        stats_row = connection.execute(
+            """SELECT COUNT(*) AS n,
+               AVG(len_title) AS lt, AVG(len_aliases) AS la, AVG(len_metadata) AS lm,
+               AVG(len_headings) AS lh, AVG(len_body) AS lb, AVG(len_path) AS lp
+               FROM documents"""
+        ).fetchone()
+        for sub_query in queries:
+            ranked_i, cand_count, q_toks, fz_notes = _rank_single_query(
+                connection, config, sub_query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, "relevance"
+            )
+            sub_trace: dict[str, Any] = {
+                "query": sub_query,
+                "tokens": q_toks,
+                "candidate_count": cand_count,
+                "matched_count": len(ranked_i),
+            }
+            if fz_notes:
+                sub_trace["fuzzy_expanded"] = fz_notes
+            sub_traces.append(sub_trace)
+            for rank_1based, (score, updated_ts, tie_ts, row, reasons, stale) in enumerate(ranked_i, start=1):
+                path = row["path"]
+                rrf_add = 1.0 / (RRF_K + rank_1based)
+                entry = fused_by_path.get(path)
+                if entry is None:
+                    fused_by_path[path] = {
+                        "rrf": rrf_add,
+                        "best_score": score,
+                        "updated_ts": updated_ts,
+                        "tie_ts": tie_ts,
+                        "row": row,
+                        "reasons": list(reasons),
+                        "stale": stale,
+                    }
+                else:
+                    entry["rrf"] += rrf_add
+                    if score > entry["best_score"]:
+                        entry["best_score"] = score
+                    entry["reasons"].extend(reasons)
+
+    fused_entries = list(fused_by_path.values())
+    if sort_by == "updated_at":
+        fused_entries.sort(key=lambda item: (-item["updated_ts"], item["row"]["path"]))
+    else:
+        fused_entries.sort(
+            key=lambda item: (-round(item["rrf"], 8), -round(item["best_score"], 6), -item["tie_ts"], item["row"]["path"])
+        )
+
+    ranked_tuples = [
+        (entry["rrf"] if sort_by == "relevance" else entry["best_score"], entry["updated_ts"], entry["tie_ts"], entry["row"], entry["reasons"], entry["stale"])
+        for entry in fused_entries
+    ]
+    results, warnings = _format_ranked_results(ranked_tuples[:limit], config)
+    trace.append({"stage": "lexical", "fusion": "rrf", "rrf_k": RRF_K, "sub_queries": sub_traces})
+    trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked_tuples)})
+    if trace_level == "full":
+        trace.append(
+            {
+                "stage": "candidates",
+                "items": [
+                    {"path": entry["row"]["path"], "rrf": round(entry["rrf"], 6), "score": round(entry["best_score"], 6)}
+                    for entry in fused_entries
+                ],
+            }
+        )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "query": " | ".join(queries),
+        "queries": queries,
+        "semantic": None,
+        "total_matched": len(ranked_tuples),
+        "results": results,
+        "warnings": warnings,
+        "trace": trace,
+    }
+
+
 def query_index(
     wiki_root: Path,
     query: str,
@@ -1584,214 +1982,33 @@ def _query_locked(
     elif include_journal and prefixes and "journal" not in prefixes:
         prefixes += ("journal",)
     _, database, _ = runtime_paths(root)
-    q_weights, seg_ids, long_run_subgrams = weighted_query_tokens(query)
-    required_relationship_subjects = relationship_subjects(query)
-    trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
-
-    filters: list[str] = []
-    parameters: list[Any] = []
-    if prefixes:
-        prefix_filter = "(documents.path = ? OR substr(documents.path, 1, ?) = ?)"
-        filters.append("(" + " OR ".join(prefix_filter for _ in prefixes) + ")")
-        for prefix in prefixes:
-            parameters.extend((prefix, len(prefix) + 1, prefix + "/"))
-    if concept_type:
-        filters.append("documents.concept_type = ?")
-        parameters.append(concept_type)
-    if config.v03:
-        filters.append("documents.status IN ('stable', 'draft', 'deprecated')")
-    if not include_draft:
-        filters.append("lower(documents.status) != 'draft'")
-    if not include_deprecated:
-        filters.append("lower(documents.status) != 'deprecated'")
-    if since_ts is not None:
-        filters.append("documents.updated_at_ts >= ?")
-        parameters.append(since_ts)
-    if until_ts is not None:
-        filters.append("documents.updated_at_ts <= ?")
-        parameters.append(until_ts)
-
+    filters, parameters = _build_query_filters(
+        config, prefixes, concept_type, include_draft, include_deprecated, since_ts, until_ts
+    )
     now_dt = datetime.now().astimezone()
     now_ts = now_dt.timestamp()
-    fuzzy_notes: list[str] = []
-    search_terms: list[str] = []
-    token_idf: dict[str, float] = {}
-    total_idf = 1.0
-    avg_lens: dict[str, float] = {}
-    rows: list[sqlite3.Row] = []
+    trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
 
     with connect(database, read_only=True) as connection:
-        if q_weights:
-            stats_row = connection.execute(
+        stats_row = (
+            connection.execute(
                 """SELECT COUNT(*) AS n,
                    AVG(len_title) AS lt, AVG(len_aliases) AS la, AVG(len_metadata) AS lm,
                    AVG(len_headings) AS lh, AVG(len_body) AS lb, AVG(len_path) AS lp
                    FROM documents"""
             ).fetchone()
-            n_docs = int(stats_row["n"]) if stats_row else 0
-            avg_lens = {
-                "title": max(1.0, float(stats_row["lt"] or 1.0)),
-                "aliases": max(1.0, float(stats_row["la"] or 1.0)),
-                "metadata": max(1.0, float(stats_row["lm"] or 1.0)),
-                "headings": max(1.0, float(stats_row["lh"] or 1.0)),
-                "body": max(1.0, float(stats_row["lb"] or 1.0)),
-                "path": max(1.0, float(stats_row["lp"] or 1.0)),
-            }
-            vocab_terms: set[str] = set()
-            for tok in q_weights:
-                parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
-                vocab_terms.update(parts if len(parts) > 1 else [tok])
-            df_map: dict[str, int] = {}
-            if vocab_terms:
-                placeholders = ",".join("?" for _ in vocab_terms)
-                for vrow in connection.execute(
-                    f"SELECT term, doc FROM search_vocab WHERE term IN ({placeholders})",
-                    list(vocab_terms),
-                ):
-                    df_map[vrow["term"]] = int(vrow["doc"])
-
-            expanded, fuzzy_notes = _expand_oov_latin_terms(connection, q_weights, seg_ids, df_map)
-            for tok, q_weight in expanded.items():
-                parts = [part for part in LATIN_SPLIT_RE.split(tok) if part]
-                if len(parts) == 1:
-                    df = df_map.get(tok, 0)
-                else:
-                    df = min((df_map.get(part, 0) for part in parts), default=0)
-                if df > 0:
-                    search_terms.append(tok)
-                elif tok in long_run_subgrams and any(
-                    seg_ids.get(other) == seg_ids.get(tok) and df_map.get(other, 0) > 0
-                    for other in expanded
-                ):
-                    # Skip OOV cross-boundary CJK n-grams inside long runs (>=5 chars) when real terms match.
-                    continue
-                eff_df = max(1, df)
-                idf = math.log(1.0 + (n_docs - eff_df + 0.5) / (eff_df + 0.5))
-                token_idf[tok] = idf * q_weight
-            total_idf = sum(token_idf.values()) or 1.0
-            search_terms = list(dict.fromkeys(search_terms))
-
-            if search_terms:
-                fts_filters = ["search MATCH ?", *filters]
-                fts_params: list[Any] = [_fts_expression(search_terms), *parameters]
-                sql = (
-                    "SELECT documents.*, search.title AS terms_title, search.aliases AS terms_aliases, "
-                    "search.metadata AS terms_metadata, search.headings AS terms_headings, "
-                    "search.body AS terms_body, search.path AS terms_path "
-                    "FROM search JOIN documents ON documents.id = search.document_id WHERE "
-                    + " AND ".join(fts_filters)
-                )
-                rows = list(connection.execute(sql, fts_params))
-        else:
-            where_clause = (" WHERE " + " AND ".join(filters)) if filters else ""
-            order_clause = (
-                " ORDER BY documents.updated_at_ts DESC, documents.path ASC"
-                if sort_by == "updated_at"
-                else " ORDER BY documents.path ASC"
-            )
-            sql = (
-                "SELECT id, path, concept_type, title, description, abstract, tags_json, keywords_json, "
-                "aliases_json, status, verified, stale_after, generated_json, mtime_ns, size, l0, l1, "
-                "headings_json, searchable_extra, '' AS body_text, updated_at, updated_at_ts, summary "
-                "FROM documents" + where_clause + order_clause
-            )
-            rows = list(connection.execute(sql, parameters))
-
-    active_tokens = [(tok, f" {tok} ") for tok in search_terms]
-    phrases = query_phrases(query) if q_weights else []
-    total_segs = len(set(seg_ids.values())) if seg_ids else 0
-
-    ranked: list[tuple[float, float, sqlite3.Row, list[str], bool]] = []
-    for row in rows:
-        if required_relationship_subjects and any(
-            not _row_contains_subject(row, subject) for subject in required_relationship_subjects
-        ):
-            continue
-        stale = is_stale(row["stale_after"], now=now_dt, v03=config.v03)
-        if active_prefixes and stale:
-            continue
-        if q_weights:
-            lexical, reasons, strong = _bm25f_score(
-                row,
-                query,
-                active_tokens,
-                token_idf,
-                total_idf,
-                seg_ids,
-                total_segs,
-                avg_lens,
-                phrases,
-                now_ts,
-            )
-        else:
-            lexical, reasons, strong = 0.0, [], True
-        governance = 0.0
-        if row["verified"]:
-            governance += 0.08
-            reasons.append("verified")
-        if stale:
-            governance -= 0.22
-            reasons.append("stale")
-        if row["status"].lower() == "draft":
-            governance -= 0.12
-            reasons.append("draft")
-        if row["status"].lower() == "deprecated":
-            governance -= 0.30
-            reasons.append("deprecated")
-        score = lexical + governance
-        if strong or lexical >= 0.35:
-            updated_ts = float(row["updated_at_ts"] or 0.0)
-            tie_ts = _episodic_event_ts(row["path"], updated_ts) if row["path"].startswith("episodic/") else updated_ts
-            ranked.append((score, updated_ts, tie_ts, row, reasons, stale))
-
-    if sort_by == "updated_at":
-        ranked.sort(key=lambda item: (-item[1], item[3]["path"]))
-    else:
-        ranked.sort(key=lambda item: (-round(item[0], 6), -item[2], item[3]["path"]))
-
-    results: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    for score, updated_ts, _tie_ts, row, reasons, stale in ranked[:limit]:
-        status = row["status"]
-        if stale:
-            warnings.append(f"{row['path']} is stale after {row['stale_after']}")
-        if status.lower() in {"draft", "deprecated"}:
-            warnings.append(f"{row['path']} is a {status.lower()} document")
-        results.append(
-            {
-                "path": row["path"],
-                "title": row["title"],
-                "type": row["concept_type"],
-                "description": row["description"],
-                "abstract": row["abstract"],
-                "summary": row["summary"],
-                "updated_at": row["updated_at"],
-                "updated_at_ts": updated_ts,
-                "aliases": json.loads(row["aliases_json"]),
-                "status": status,
-                "recommended_level": "l2",
-                "l0": row["l0"],
-                "l1": row["l1"],
-                "governance": {
-                    "verified": bool(row["verified"]),
-                    "stale": stale,
-                    "stale_after": row["stale_after"] or None,
-                    **(
-                        {"trust": ("unverified", "machine-confirmed", "human-reviewed")[row["verified"]]}
-                        if config.v03
-                        else {}
-                    ),
-                },
-                "scores": {"lexical": round(score, 6), "semantic": None},
-                "matched": list(dict.fromkeys(reasons)),
-            }
+            if query.strip()
+            else None
         )
-    if not results:
-        warnings.append("no sufficiently relevant Wiki document found")
+        ranked, candidate_count, q_toks, fuzzy_notes = _rank_single_query(
+            connection, config, query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, sort_by
+        )
+
+    results, warnings = _format_ranked_results(ranked[:limit], config)
     lexical_trace: dict[str, Any] = {
         "stage": "lexical",
-        "tokens": list(q_weights.keys()),
-        "candidate_count": len(rows),
+        "tokens": q_toks,
+        "candidate_count": candidate_count,
         "path_prefix": prefixes[0] if path_prefix else None,
         "type": concept_type,
     }
@@ -1815,7 +2032,7 @@ def _query_locked(
         "semantic": None,
         "total_matched": len(ranked),
         "results": results,
-        "warnings": list(dict.fromkeys(warnings)),
+        "warnings": warnings,
         "trace": trace,
     }
 

@@ -52,15 +52,15 @@ work = "/path/to/your/work/memory"
 
 ## MCP Tools (Read-Only Retrieval & Validation)
 
-`mneme-mcp` exposes five read-only tools. Memory pages remain Markdown and YAML source files. Editing uses the host harness file tools after `mneme_query` or `mneme_read` returns a path with `include_file_path=true`.
+`mneme-mcp` exposes five read-only tools. Memory pages remain Markdown and YAML source files. Editing uses the host harness file tools after `mneme_search` or `mneme_read` returns a path with `include_file_path=true`.
 
 - `mneme_info(vault=null)` inspects the active bundle root, resolution source, and configured vaults.
-- `mneme_query(query="", scope="all", sort_by=null, since=null, until=null, limit=8, include_draft=false, include_file_path=false, vault=null)` returns time-filtered memory items with `total_matched`, `truncated`, summaries, trust, staleness, and update age.
+- `mneme_search(queries=[], scope="all", sort_by=null, since=null, until=null, limit=8, include_draft=false, include_file_path=false, vault=null)` searches with 1–4 phrasings/bilingual variants for one intent (BM25F + RRF fusion + deduplication) or `[]` to list recent memories, returning `total_matched`, `truncated`, summaries, trust, staleness, and update age.
 - `mneme_read(paths, mode="full", section=null, max_chars=12000, include_file_path=false, vault=null)` reads one to five pages as original Markdown, a heading outline, or a heading section.
 - `mneme_graph(path, vault=null)` returns both incoming `backlinks` and outgoing `outbound` references with one-line excerpts.
 - `mneme_validate(vault=null)` validates OKF 0.3 frontmatter, links, and bundle structure.
 
-`mneme_query` and `mneme_read` omit local absolute paths by default. Set `include_file_path=true` when the host harness needs to edit a source file.
+`mneme_search` and `mneme_read` omit local absolute paths by default. Set `include_file_path=true` when the host harness needs to edit a source file.
 
 `mneme-mcp-http` keeps its OAuth-protected listener unchanged by default. To also expose a second, unauthenticated listener for clients on the same machine, set `MNEME_MCP_LOCAL_PORT` (or pass `--local-port`); it binds only to `127.0.0.1` and uses `/mneme/mcp` by default. Set `MNEME_MCP_LOCAL_PATH` (or `--local-path`) to change that route. The local listener rejects reverse-proxy forwarding headers and does not expose OAuth endpoints.
 

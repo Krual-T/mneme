@@ -131,16 +131,21 @@ class MnemeTest(unittest.TestCase):
                 tools = await session.list_tools()
                 self.assertEqual(
                     {tool.name for tool in tools.tools},
-                    {"mneme_info", "mneme_query", "mneme_read", "mneme_graph", "mneme_validate"},
+                    {"mneme_info", "mneme_search", "mneme_read", "mneme_graph", "mneme_validate"},
                 )
+                search_tool = next(tool for tool in tools.tools if tool.name == "mneme_search")
+                queries_schema = search_tool.inputSchema["properties"]["queries"]
+                self.assertEqual(queries_schema.get("type"), "array")
+                self.assertEqual(queries_schema.get("maxItems"), 4)
+                self.assertNotIn("anyOf", queries_schema)
                 for tool in tools.tools:
                     self.assertTrue(tool.annotations.readOnlyHint)
                     self.assertFalse(tool.annotations.destructiveHint)
                     self.assertTrue(tool.annotations.idempotentHint)
                     self.assertFalse(tool.annotations.openWorldHint)
 
-                query = await session.call_tool("mneme_query", {
-                    "query": "南网环境", "include_file_path": True,
+                query = await session.call_tool("mneme_search", {
+                    "queries": ["南网环境"], "include_file_path": True,
                 })
                 items = query.structuredContent["items"]
                 self.assertEqual([item["title"] for item in items[:2]], ["南网环境", "会议"])
@@ -149,7 +154,7 @@ class MnemeTest(unittest.TestCase):
                 self.assertNotIn("matched", items[0])
                 self.assertNotIn("results", query.structuredContent)
 
-                recent = await session.call_tool("mneme_query", {
+                recent = await session.call_tool("mneme_search", {
                     "scope": "all", "since": "7d", "limit": 20,
                 })
                 self.assertIn("total_matched", recent.structuredContent)
@@ -162,7 +167,7 @@ class MnemeTest(unittest.TestCase):
                 self.assertNotIn("/semantic/old-time.md", [item["path"] for item in recent_items])
                 self.assertNotIn("file_path", recent_items[0])
 
-                old_window = await session.call_tool("mneme_query", {
+                old_window = await session.call_tool("mneme_search", {
                     "since": "2026-12-01", "until": "2026-12-15", "limit": 20,
                 })
                 self.assertEqual([item["title"] for item in old_window.structuredContent["items"]], ["旧记录"])
@@ -339,8 +344,8 @@ stale_after: '2026-04-12T08:00:00'
 
         with patch.object(hashlib, "sha256", wraps=hashlib.sha256) as mock_sha, \
              patch.object(core, "load_document", wraps=core.load_document) as mock_load:
-            browse = mcp_server.query_bundle(self.root, query="", scope="semantic", sort_by="updated_at", limit=8)
-            search = mcp_server.query_bundle(self.root, query="项目乙", limit=8)
+            browse = mcp_server.search_bundle(self.root, queries=[], scope="semantic", sort_by="updated_at", limit=8)
+            search = mcp_server.search_bundle(self.root, queries=["项目乙"], limit=8)
             self.assertEqual(mock_sha.call_count, 0)
             self.assertEqual(mock_load.call_count, 0)
             browse_paths = [item["path"] for item in browse["items"]]
@@ -348,3 +353,42 @@ stale_after: '2026-04-12T08:00:00'
             self.assertEqual(search["items"][0]["path"], "/semantic/b.md")
             self.assertEqual(search["total_matched"], len(search["items"]))
             self.assertGreaterEqual(search["total_matched"], 1)
+
+    def test_p0_multi_query_rrf_fusion_dedup_and_validation(self):
+        from okf_retrieval import mcp_server
+
+        self.page(
+            "semantic/methods/collaboration.md",
+            "团队协作与汇报约定",
+            "description: 汇报先给结论，对齐沟通节奏与同步方式\n",
+            "协作汇报遵循结论先行原则，跨人沟通对齐背景与决策点。",
+        )
+        self.page(
+            "semantic/only-meeting.md",
+            "开会签到记录",
+            "description: 会议室预约和开会签到\n",
+            "每周开会前确认会议室。",
+        )
+        self.page(
+            "semantic/only-sync.md",
+            "同步脚本说明",
+            "description: 定时同步任务\n",
+            "sync 脚本负责拉取远端变更。",
+        )
+
+        res = mcp_server.search_bundle(
+            self.root,
+            queries=["开会 汇报 沟通", "协作 结论先行", "collaboration sync"],
+            limit=8,
+        )
+        paths = [item["path"] for item in res["items"]]
+        # Document supported across multiple query phrasings rises to #1 and appears only once.
+        self.assertEqual(paths[0], "/semantic/methods/collaboration.md")
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(res["total_matched"], len(paths))
+
+        # Validation: at most 4 queries, must be list[str].
+        with self.assertRaisesRegex(ValueError, "at most 4"):
+            mcp_server.search_bundle(self.root, queries=["a", "b", "c", "d", "e"])
+        with self.assertRaisesRegex(ValueError, "list of strings"):
+            mcp_server.search_bundle(self.root, queries="not-a-list")  # type: ignore[arg-type]

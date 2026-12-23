@@ -39,8 +39,8 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "mneme_query",
-        "description": "Query Mneme memories by relevance or update time (limit 1-20; use focused queries instead of packing unrelated topics into one call).",
+        "name": "mneme_search",
+        "description": "Search Mneme memories by relevance or update time. Pass 1-4 phrasings or bilingual variants for one search intent (fused via RRF and deduplicated), or [] to list recent memories. Use separate parallel calls for unrelated topics.",
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
@@ -50,7 +50,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "default": ""},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 4,
+                    "default": [],
+                    "description": "0-4 phrasings or bilingual variants for one search intent; [] lists recent memories.",
+                },
                 "scope": {"type": "string", "enum": ["all", "semantic", "episodic", "archive"], "default": "all"},
                 "sort_by": {"type": "string", "enum": ["relevance", "updated_at"]},
                 "since": {"type": "string"},
@@ -329,10 +335,13 @@ def _scope_options(scope: str) -> tuple[tuple[str, ...], str | None, bool, bool]
     raise ValueError(f"invalid scope: {scope!r}")
 
 
-def query_bundle(
+MAX_SEARCH_QUERIES = 4
+
+
+def search_bundle(
     target: Path,
     *,
-    query: str = "",
+    queries: list[str] | None = None,
     scope: str = "all",
     sort_by: str | None = None,
     since: str | None = None,
@@ -341,20 +350,24 @@ def query_bundle(
     include_draft: bool = False,
     include_file_path: bool = False,
 ) -> dict[str, Any]:
-    if not isinstance(query, str):
-        raise ValueError("query must be a string")
+    raw_queries = [] if queries is None else queries
+    if not isinstance(raw_queries, list) or any(not isinstance(item, str) for item in raw_queries):
+        raise ValueError("queries must be a list of strings")
+    if len(raw_queries) > MAX_SEARCH_QUERIES:
+        raise ValueError(f"queries must contain at most {MAX_SEARCH_QUERIES} search strings")
+    cleaned_queries = [item.strip() for item in raw_queries if item.strip()]
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 20:
         raise ValueError("limit must be an integer from 1 to 20")
     if sort_by is None:
-        sort_by = "updated_at" if not query.strip() else "relevance"
+        sort_by = "updated_at" if not cleaned_queries else "relevance"
     if sort_by not in {"relevance", "updated_at"}:
         raise ValueError(f"invalid sort_by: {sort_by!r}")
     since_at = _parse_bound(since)
     until_at = _parse_bound(until, upper=True)
     active, path_prefix, include_deprecated, include_history_drafts = _scope_options(scope)
-    result = core.query_index(
+    result = core.search_index(
         target,
-        query,
+        cleaned_queries,
         limit=limit,
         active_prefixes=active,
         path_prefix=path_prefix,
@@ -515,6 +528,7 @@ def graph_bundle(target: Path, path: str) -> dict[str, Any]:
 def make_server(root: Path | None = None):
     from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ClientCapabilities, RootsCapability, ToolAnnotations
+    from pydantic import Field
 
     fixed_root = _validate_bundle(root) if root is not None else None
     server = FastMCP("mneme")
@@ -546,8 +560,12 @@ def make_server(root: Path | None = None):
         return {"root": str(info.path), "source": info.source, "vault": info.vault, "configured_vaults": sorted(cfg.vaults)}
 
     @server.tool(annotations=read_only)
-    async def mneme_query(
-        query: str = "",
+    async def mneme_search(
+        queries: list[str] = Field(
+            default_factory=list,
+            max_length=MAX_SEARCH_QUERIES,
+            description="0-4 phrasings or bilingual variants for one search intent (fused via RRF and deduplicated); [] lists recent memories. Use separate parallel calls for unrelated topics.",
+        ),
         scope: Literal["all", "semantic", "episodic", "archive"] = "all",
         sort_by: Literal["relevance", "updated_at"] | None = None,
         since: str | None = None,
@@ -558,10 +576,11 @@ def make_server(root: Path | None = None):
         vault: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
+        """Search Mneme memories by relevance or update time. Pass 1-4 phrasings for one intent (fused via RRF), or [] to list recent memories."""
         target = (await active_root(ctx, vault=vault)).path
-        return query_bundle(
+        return search_bundle(
             target,
-            query=query,
+            queries=queries,
             scope=scope,
             sort_by=sort_by,
             since=since,
