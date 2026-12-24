@@ -58,7 +58,12 @@ class LocalModelServer:
                     else:
                         body = {"output": {"results": results}}
                 else:
-                    texts = payload.get("input", {}).get("texts", payload.get("input", []))
+                    raw_input = payload.get("input")
+                    texts = (
+                        raw_input.get("texts", [])
+                        if isinstance(raw_input, dict)
+                        else (raw_input if isinstance(raw_input, list) else [])
+                    )
                     vectors = [owner.vector_for(str(text)) for text in texts]
                     if "openai" in self.path:
                         body = {"data": [{"index": i, "embedding": vec} for i, vec in enumerate(vectors)]}
@@ -274,18 +279,28 @@ def test_fusion_math_exact_title_and_dual_gate_new_document_protection():
         rrf_k_vec = 50
         exact_title_bonus = 0.015
 
-    candidates = [
-        {"path": "noise.md", "lex_score": 0.1, "lex_rank": 1, "reasons": [], "tie_ts": 0},
-        {"path": "semantic-target.md", "lex_score": 0.2, "lex_rank": 2, "reasons": [], "tie_ts": 0},
+    lexical = [
+        {"path": "noise.md", "lexical": 0.1, "reasons": [], "tie_ts": 0},
+        {"path": "semantic-target.md", "lexical": 0.2, "reasons": [], "tie_ts": 0},
     ]
-    fused = fuse_hybrid_single_query(candidates, {"noise.md": 0.50, "semantic-target.md": 0.68}, {"semantic-target.md"}, C())
+    vectors = [
+        {"path": "noise.md", "semantic": 0.50},
+        {"path": "semantic-target.md", "semantic": 0.68},
+    ]
+    fused = fuse_hybrid_single_query(lexical, vectors, C(), indexed_vec_paths={"semantic-target.md"})
     assert fused and fused[0]["path"] == "semantic-target.md"
     exact = fuse_hybrid_single_query(
-        [{"path": "exact.md", "lex_score": 1.3, "lex_rank": 1, "reasons": ["exact-title-or-alias"], "tie_ts": 0}, candidates[1]],
-        {"exact.md": 0.68, "semantic-target.md": 0.99}, {"exact.md", "semantic-target.md"}, C())
+        [{"path": "exact.md", "lexical": 1.3, "reasons": ["exact-title-or-alias"], "tie_ts": 0}, lexical[1]],
+        [{"path": "exact.md", "semantic": 0.68}, {"path": "semantic-target.md", "semantic": 0.99}],
+        C(),
+        indexed_vec_paths={"exact.md", "semantic-target.md"},
+    )
     assert exact[0]["path"] == "exact.md"
+    # A pure vector hit with no lexical row is retained.
+    pure_vector = fuse_hybrid_single_query([], [{"path": "semantic-target.md", "semantic": 0.68}], C(), indexed_vec_paths={"semantic-target.md"})
+    assert pure_vector and pure_vector[0]["path"] == "semantic-target.md"
     # A newly-created, not-yet-vectorized path remains visible despite weak lexical evidence.
-    fresh = fuse_hybrid_single_query([candidates[0]], {"noise.md": 0.1}, set(), C())
+    fresh = fuse_hybrid_single_query([lexical[0]], [{"path": "noise.md", "semantic": 0.1}], C(), indexed_vec_paths=set())
     assert fresh and fresh[0]["path"] == "noise.md"
 
 
@@ -358,7 +373,14 @@ def test_protocol_bodies_and_responses_for_dashscope_and_openai(tmp_path: Path, 
 
 
 def test_relationship_subject_isolation_and_vector_fallback(tmp_path: Path, isolated_env, model_server: LocalModelServer):
-    root = make_bundle(tmp_path, {"semantic/deng-caifang.md": ("Deng", "relationship Deng Zhangsan"), "semantic/other.md": ("Other", "unrelated")})
+    root = make_bundle(
+        tmp_path,
+        {
+            "semantic/deng-caifang.md": ("Deng", "relationship Deng Zhangsan"),
+            "semantic/target.md": ("Target", "semantic target"),
+            "semantic/other.md": ("Other", "unrelated"),
+        },
+    )
     cfg = embedding_config(model_server)
     embed_bundle(root, embedding_config=cfg)
     result = core.search_index(root, ["张三的女朋友是谁"], embedding_config=cfg)
@@ -367,10 +389,35 @@ def test_relationship_subject_isolation_and_vector_fallback(tmp_path: Path, isol
 
     model_server.failures[f"/dashscope/embedding"] = (500, {"error": "upstream"})
     fallback = core.search_index(root, ["semantic target"], embedding_config=cfg)
-    assert fallback["results"]
+    assert fallback["results"][0]["path"] == "semantic/target.md"
+    assert fallback["results"][0]["scores"]["semantic"] is None
     semantic = next(item for item in fallback["trace"] if item.get("stage") == "semantic")
     assert semantic["used"] is False
     assert semantic["fallback"]
+
+
+def test_scope_and_since_filters_block_vector_leakage(tmp_path: Path, isolated_env, model_server: LocalModelServer):
+    root = make_bundle(
+        tmp_path,
+        {
+            "semantic/current.md": ("Current", "semantic target"),
+            "episodic/old.md": ("Old event", "semantic target"),
+        },
+    )
+    cfg = embedding_config(model_server)
+    embed_bundle(root, embedding_config=cfg)
+    write_runtime_config(tmp_path, model_server)
+    scoped = mcp_server.search_bundle(root, queries=["semantic target"], scope="semantic", limit=10)
+    assert scoped["items"]
+    assert all("episodic/" not in item["path"] for item in scoped["items"])
+    future = mcp_server.search_bundle(
+        root,
+        queries=["semantic target"],
+        scope="all",
+        since="2099-01-01T00:00:00+08:00",
+        limit=10,
+    )
+    assert future["items"] == []
 
 
 def test_matched_section_mcp_contract_and_short_page_shape(tmp_path: Path, isolated_env, model_server: LocalModelServer):
@@ -460,14 +507,32 @@ def test_mcp_http_local_lifecycle_and_health(tmp_path: Path, isolated_env, model
         with urlopen(f"http://127.0.0.1:{handle.local_port}/health", timeout=3) as response:
             assert response.status == 200
             assert json.load(response)["ok"] is True
-        request = Request(
+        local_request = Request(
             f"http://127.0.0.1:{handle.local_port}{handle.local_mcp_path}",
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(),
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "mneme_search", "arguments": {"queries": ["semantic target"]}},
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(local_request, timeout=3) as response:
+            assert response.status == 200
+            payload = json.load(response)
+        assert payload["result"]["structuredContent"]["items"]
+
+        public_request = Request(
+            f"http://127.0.0.1:{handle.port}/mcp",
+            data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=3)
+            urlopen(public_request, timeout=3)
         assert error.value.code == 401
     finally:
         handle.close()
