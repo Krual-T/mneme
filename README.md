@@ -6,7 +6,7 @@ This repository packages:
 - **MCP Server (`mneme-mcp`)**: local `stdio` MCP server with zero-config XDG defaults, user-level multi-vault configuration, and MCP `roots/list` workspace discovery.
 - **Remote HTTP MCP Server (`mneme-mcp-http`)**: standalone Streamable HTTP + OAuth 2.0/PKCE gateway for remote MCP clients (such as Web Gemini Custom Connectors) behind a reverse proxy or Cloudflare Tunnel, with zero extra dependencies.
 - **CLI (`wiki-retrieval`, `mneme-context`)**: validation, indexing, deterministic search, backlinks, and context injection.
-- **Dual-compatible Plugin (`plugin.json` + `.codex-plugin/plugin.json`)**: ships `mneme-mcp` together with the `skills/using-mneme` skill for both **Antigravity (AGY)** and **Codex**.
+- **Dual-compatible Plugin (`plugin.json` + `plugins/mneme/.codex-plugin/plugin.json` + `.agents/plugins/marketplace.json`)**: ships `mneme-mcp` together with the `using-mneme` skill for both **Antigravity (AGY)** and **Codex**.
 
 ## Quick Start
 
@@ -20,7 +20,14 @@ uv tool install --editable '/path/to/mneme[mcp]'
 Symlink this repository to `~/.gemini/config/plugins/mneme` and enable **mneme** in **Plugins**.
 
 ### Codex
-Add to `~/.codex/config.toml` (or load this directory as a Codex plugin):
+Install the `mneme` plugin from this repository marketplace (provides `using-mneme`):
+
+```bash
+codex plugin marketplace add /path/to/mneme
+codex plugin add mneme@mneme
+```
+
+And configure the MCP server in `~/.codex/config.toml` (either local `stdio` or a running local `mneme-mcp-http` listener):
 
 ```toml
 [mcp_servers.mneme]
