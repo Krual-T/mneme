@@ -378,6 +378,23 @@ def search_bundle(
         since_ts=since_at.timestamp() if since_at is not None else None,
         until_ts=until_at.timestamp() if until_at is not None else None,
     )
+    try:
+        from . import vector
+        vector_cfg = vector.load_embedding_config()
+        if vector_cfg.enabled and vector_cfg.auto_embed_debounce_s > 0:
+            index_path = core.runtime_paths(target)[1]
+            vdb_path = target / ".okf" / "vectors.sqlite3"
+            stale_vectors = (
+                not vdb_path.is_file()
+                or (index_path.is_file() and index_path.stat().st_mtime_ns > vdb_path.stat().st_mtime_ns)
+            )
+            if stale_vectors:
+                vector.schedule_background_embed(
+                    target, delay=vector_cfg.auto_embed_debounce_s,
+                    embedding_config=vector_cfg,
+                )
+    except Exception:
+        pass
     now = datetime.now().astimezone()
     local_tz = _local_zone()
     items: list[dict[str, Any]] = []
@@ -398,6 +415,8 @@ def search_bundle(
         }
         if include_file_path:
             item["file_path"] = str((target / relative).resolve())
+        if hit.get("matched_section"):
+            item["matched_section"] = hit["matched_section"]
         items.append(item)
     total_matched = int(result.get("total_matched", len(items)))
     return {

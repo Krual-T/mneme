@@ -8,6 +8,7 @@ from typing import Any
 
 from . import __version__
 from .core import backlinks, discover_wiki_root, get_document, query_index, status_index, sync_index, validate_wiki
+from .vector import embed_bundle
 
 
 def _wiki_root(value: str | None) -> Path:
@@ -52,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser = subparsers.add_parser("sync", help="Synchronize the derived SQLite index")
     _add_wiki_root(sync_parser)
     sync_parser.add_argument("--format", choices=("json", "text"), default="json")
+    sync_parser.add_argument("--embed", action="store_true", help="Build/update the optional vector index after lexical sync")
+
+    embed_parser = subparsers.add_parser("embed", help="Build/update the optional vector index")
+    _add_wiki_root(embed_parser)
+    embed_parser.add_argument("--force", action="store_true")
+    embed_parser.add_argument("--format", choices=("json", "text"), default="json")
 
     status_parser = subparsers.add_parser("status", help="Report index state without changing it")
     _add_wiki_root(status_parser)
@@ -92,7 +99,13 @@ def main(argv: list[str] | None = None) -> int:
             _emit(payload, args.format)
             return 0 if payload["valid"] else 1
         if args.command == "sync":
-            _emit(sync_index(root), args.format)
+            payload = sync_index(root)
+            if args.embed:
+                payload["vectors"] = embed_bundle(root)
+            _emit(payload, args.format)
+            return 0
+        if args.command == "embed":
+            _emit(embed_bundle(root, force=args.force), args.format)
             return 0
         if args.command == "status":
             _emit(status_index(root), args.format)

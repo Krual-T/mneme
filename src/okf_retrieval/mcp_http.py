@@ -488,6 +488,11 @@ class MnemeHttpServerHandle:
     local_thread: threading.Thread | None = None
 
     def close(self) -> None:
+        try:
+            from .vector import cancel_background_embeds
+            cancel_background_embeds()
+        except Exception:
+            pass
         self._ctx.sse_stop.set()
         self.server.shutdown()
         self.server.server_close()

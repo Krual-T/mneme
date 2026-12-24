@@ -1246,6 +1246,8 @@ def status_index(
     changed: int | None = None,
     removed: int | None = None,
     sources: list[SourceFile] | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     root = discover_wiki_root(explicit=wiki_root)
     config = load_config(root)
@@ -1272,6 +1274,22 @@ def status_index(
             payload["built_at"] = values.get("built_at")
             payload["documents"] = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
         payload["fresh"] = _sources_fresh(database, config, root)
+    vectors_path = root / ".okf" / "vectors.sqlite3"
+    vector_info: dict[str, Any] = {
+        "exists": vectors_path.is_file(), "model": None, "dimension": None,
+        "chunks": 0, "documents": 0,
+    }
+    if vectors_path.is_file():
+        try:
+            with sqlite3.connect(vectors_path) as connection:
+                meta = {row[0]: row[1] for row in connection.execute("SELECT key,value FROM vec_meta")}
+                vector_info["model"] = meta.get("model")
+                vector_info["dimension"] = int(meta["dimension"]) if meta.get("dimension") else None
+                vector_info["chunks"] = int(connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+                vector_info["documents"] = int(connection.execute("SELECT COUNT(DISTINCT doc_path) FROM chunks").fetchone()[0])
+        except (OSError, sqlite3.Error, ValueError):
+            vector_info["exists"] = False
+    payload["vectors"] = vector_info
     if changed is not None:
         payload["changed"] = changed
     if removed is not None:
@@ -1534,44 +1552,26 @@ def search_index(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     cleaned = [q.strip() for q in queries if q.strip()]
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
-        if len(cleaned) <= 1:
-            return _query_locked(
-                root,
-                cleaned[0] if cleaned else "",
-                limit,
-                path_prefix,
-                include_journal,
-                concept_type,
-                include_draft,
-                include_deprecated,
-                trace_level,
-                active_prefixes,
-                ignore_default_prefixes,
-                sort_by,
-                since_ts,
-                until_ts,
-            )
-        return _search_multi_locked(
-            root,
-            cleaned,
-            limit,
-            path_prefix,
-            include_journal,
-            concept_type,
-            include_draft,
-            include_deprecated,
-            trace_level,
-            active_prefixes,
-            ignore_default_prefixes,
-            sort_by,
-            since_ts,
-            until_ts,
+    if len(cleaned) <= 1:
+        return _query_locked(
+            root, cleaned[0] if cleaned else "", limit, path_prefix, include_journal,
+            concept_type, include_draft, include_deprecated, trace_level,
+            active_prefixes, ignore_default_prefixes, sort_by, since_ts, until_ts,
+            embedding_config, rerank_config,
         )
+    return _search_multi_locked(
+        root, cleaned, limit, path_prefix, include_journal, concept_type,
+        include_draft, include_deprecated, trace_level, active_prefixes,
+        ignore_default_prefixes, sort_by, since_ts, until_ts,
+        embedding_config, rerank_config,
+    )
 
 
 def _rank_single_query(
@@ -1756,6 +1756,7 @@ def _build_query_filters(
 def _format_ranked_results(
     ranked_slice: list[tuple[float, float, float, sqlite3.Row, list[str], bool]],
     config: Config,
+    hybrid_scores: dict[str, tuple[float | None, float | None, str | None, float | None]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -1790,13 +1791,121 @@ def _format_ranked_results(
                         else {}
                     ),
                 },
-                "scores": {"lexical": round(score, 6), "semantic": None},
+                "scores": {
+                    "lexical": round(
+                        hybrid_scores[row["path"]][3]
+                        if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None, None))[3] is not None
+                        else score,
+                        6,
+                    ),
+                    "semantic": (round(hybrid_scores[row["path"]][0], 6)
+                                 if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None, None))[0] is not None
+                                 else None),
+                    "rerank": (round(hybrid_scores[row["path"]][1], 6)
+                               if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None, None))[1] is not None
+                               else None),
+                },
                 "matched": list(dict.fromkeys(reasons)),
             }
         )
+        if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None, None))[2]:
+            results[-1]["matched_section"] = hybrid_scores[row["path"]][2]
     if not results:
         warnings.append("no sufficiently relevant Wiki document found")
     return results, list(dict.fromkeys(warnings))
+
+
+def _hybridize_ranked(
+    root: Path,
+    ranked: list[tuple[float, float, float, sqlite3.Row, list[str], bool]],
+    query_list: list[str],
+    *,
+    embedding_config: Any | None,
+    rerank_config: Any | None,
+    allowed_paths: set[str] | None = None,
+    dense_candidates: list[dict[str, Any]] | None = None,
+    dense_error: Exception | None = None,
+) -> tuple[list[tuple[float, float, float, sqlite3.Row, list[str], bool]], dict[str, Any], dict[str, tuple[float | None, float | None, str | None, float | None]]]:
+    """Apply optional dense retrieval outside the lexical bundle lock."""
+    from . import vector
+
+    cfg = embedding_config or vector.load_embedding_config()
+    trace: dict[str, Any] = {
+        "stage": "semantic", "enabled": bool(cfg.enabled), "used": False,
+        "fallback": None, "latency_ms": 0.0, "cache_hits": 0, "vector_docs": 0,
+    }
+    if not query_list or not cfg.enabled or not (root / ".okf" / "vectors.sqlite3").is_file():
+        return ranked, trace, {}
+    started = time.monotonic()
+    try:
+        if dense_error is not None:
+            raise dense_error
+        dense = dense_candidates if dense_candidates is not None else vector.rank_dense_queries(
+            root, query_list, embedding_config=cfg, allowed_paths=allowed_paths
+        )
+        trace["used"] = bool(dense)
+        trace["vector_docs"] = len(dense)
+        trace["cache_hits"] = int(getattr(dense, "cache_hits", getattr(vector._usage_local, "cache_hit", 0)))
+        lexical = [
+            {"path": row["path"], "lexical": score, "reasons": reasons,
+             "tie_ts": tie_ts, "row": row, "updated_at_ts": updated_ts}
+            for score, updated_ts, tie_ts, row, reasons, _stale in ranked
+        ]
+        known = {item["path"] for item in lexical}
+        indexed_vec_paths = {item["path"] for item in dense}
+        eligible_dense = [item for item in dense if float(item.get("semantic", 0.0)) >= cfg.min_cosine]
+        extra_paths = [item["path"] for item in eligible_dense[:30] if item["path"] not in known]
+        if extra_paths:
+            with connect(runtime_paths(root)[1], read_only=True) as connection:
+                extra = {
+                    row["path"]: row for row in connection.execute(
+                        "SELECT * FROM documents WHERE path IN (%s)" %
+                        ",".join("?" for _ in extra_paths), extra_paths,
+                    )
+                }
+            for item in eligible_dense[:30]:
+                if item["path"] not in known and item["path"] in extra:
+                    row = extra[item["path"]]
+                    lexical.append({"path": item["path"], "lexical": 0.0, "reasons": [],
+                                    "tie_ts": float(row["updated_at_ts"] or 0.0), "row": row,
+                                    "updated_at_ts": float(row["updated_at_ts"] or 0.0)})
+        fused = vector.fuse_hybrid_single_query(lexical, dense, cfg,
+                                                indexed_vec_paths=indexed_vec_paths)
+        rerank_cfg = rerank_config or vector.load_rerank_config()
+        docs = {item["path"]: item["row"] for item in lexical}
+        fused, rerank_trace = vector.rerank_candidates(
+            root, fused, query_list, rerank_config=rerank_cfg, documents=docs,
+            return_trace=True,
+        )
+        v03_flag = load_config(root).v03
+        output: list[tuple[float, float, float, sqlite3.Row, list[str], bool]] = []
+        for item in fused:
+            row = docs.get(item["path"])
+            if row is None:
+                continue
+            reasons = list(dict.fromkeys(item.get("reasons", [])))
+            if item.get("semantic") is not None:
+                reasons.append("semantic")
+            output.append((float(item.get("score", 0.0)), float(row["updated_at_ts"] or 0.0),
+                           float(item.get("tie_ts", 0.0)), row, reasons,
+                           is_stale(row["stale_after"], v03=v03_flag)))
+        trace["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
+        trace["rerank"] = rerank_trace
+        scores = {
+            item["path"]: (item.get("semantic"), item.get("rerank"), item.get("matched_section"), float(item.get("lexical", 0.0)))
+            for item in fused
+        }
+        return output, trace, scores
+    except Exception as exc:
+        trace["fallback"] = type(exc).__name__
+        trace["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
+        rerank_cfg = rerank_config or vector.load_rerank_config()
+        trace["rerank"] = {
+            "stage": "rerank", "mode": rerank_cfg.mode, "triggered": False,
+            "used": False, "fallback": None, "latency_ms": 0.0,
+            "candidate_count": len(ranked),
+        }
+        return ranked, trace, {}
 
 
 def _search_multi_locked(
@@ -1814,6 +1923,8 @@ def _search_multi_locked(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
@@ -1839,16 +1950,59 @@ def _search_multi_locked(
     fused_by_path: dict[str, dict[str, Any]] = {}
     sub_traces: list[dict[str, Any]] = []
     with connect(database, read_only=True) as connection:
+        allowed_paths = {
+            row["path"] for row in connection.execute(
+                "SELECT documents.path FROM documents" +
+                ((" WHERE " + " AND ".join(filters)) if filters else ""),
+                parameters,
+            )
+        }
+    if active_prefixes and allowed_paths:
+        with connect(database, read_only=True) as connection:
+            stale_rows = connection.execute(
+                "SELECT path, stale_after FROM documents WHERE path IN (%s)" %
+                ",".join("?" for _ in allowed_paths), list(allowed_paths)
+            )
+            allowed_paths = {
+                row["path"] for row in stale_rows
+                if not is_stale(row["stale_after"], now=now_dt, v03=config.v03)
+            }
+    with connect(database, read_only=True) as connection:
         stats_row = connection.execute(
             """SELECT COUNT(*) AS n,
                AVG(len_title) AS lt, AVG(len_aliases) AS la, AVG(len_metadata) AS lm,
                AVG(len_headings) AS lh, AVG(len_body) AS lb, AVG(len_path) AS lp
                FROM documents"""
         ).fetchone()
-        for sub_query in queries:
-            ranked_i, cand_count, q_toks, fz_notes = _rank_single_query(
-                connection, config, sub_query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, "relevance"
+    from concurrent.futures import ThreadPoolExecutor
+    def run_lexical(sub_query: str) -> tuple[str, tuple[Any, ...]]:
+        with connect(database, read_only=True) as connection:
+            return sub_query, _rank_single_query(
+                connection, config, sub_query, filters, parameters, active_prefixes,
+                stats_row, now_dt, now_ts, "relevance",
             )
+    from . import vector
+    vector_cfg = embedding_config or vector.load_embedding_config()
+    dense_candidates: list[dict[str, Any]] | None = None
+    dense_error: Exception | None = None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        lexical_future = executor.map(run_lexical, queries)
+        dense_future = (
+            executor.submit(
+                vector.rank_dense_queries, root, queries,
+                embedding_config=vector_cfg, allowed_paths=allowed_paths,
+            )
+            if sort_by == "relevance" and vector_cfg.enabled and (root / ".okf" / "vectors.sqlite3").is_file()
+            else None
+        )
+        lexical_runs = list(lexical_future)
+        if dense_future is not None:
+            try:
+                dense_candidates = dense_future.result()
+            except Exception as exc:
+                dense_error = exc
+    for sub_query, lexical_result in lexical_runs:
+            ranked_i, cand_count, q_toks, fz_notes = lexical_result
             sub_trace: dict[str, Any] = {
                 "query": sub_query,
                 "tokens": q_toks,
@@ -1887,11 +2041,34 @@ def _search_multi_locked(
         )
 
     ranked_tuples = [
-        (entry["rrf"] if sort_by == "relevance" else entry["best_score"], entry["updated_ts"], entry["tie_ts"], entry["row"], entry["reasons"], entry["stale"])
+        (entry["best_score"], entry["updated_ts"], entry["tie_ts"], entry["row"], entry["reasons"], entry["stale"])
         for entry in fused_entries
     ]
-    results, warnings = _format_ranked_results(ranked_tuples[:limit], config)
+    if sort_by == "relevance":
+        ranked_tuples, semantic_trace, hybrid_scores = _hybridize_ranked(
+            root, ranked_tuples, queries, embedding_config=embedding_config,
+            rerank_config=rerank_config, allowed_paths=allowed_paths,
+            dense_candidates=dense_candidates, dense_error=dense_error,
+        )
+    else:
+        semantic_trace = {
+            "stage": "semantic", "enabled": bool(vector_cfg.enabled), "used": False,
+            "fallback": None, "latency_ms": 0.0, "cache_hits": 0, "vector_docs": 0,
+        }
+        hybrid_scores = {}
+    results, warnings = _format_ranked_results(ranked_tuples[:limit], config, hybrid_scores)
     trace.append({"stage": "lexical", "fusion": "rrf", "rrf_k": RRF_K, "sub_queries": sub_traces})
+    if semantic_trace["enabled"]:
+        trace.append(semantic_trace)
+        trace.append(semantic_trace.get("rerank", {
+            "stage": "rerank", "mode": (rerank_config.mode if rerank_config else "off"),
+            "triggered": False, "used": False, "fallback": None,
+            "latency_ms": 0.0, "candidate_count": len(ranked_tuples),
+        }))
+    if semantic_trace.get("fallback"):
+        warnings.append("semantic search unavailable, fell back to lexical search")
+    if semantic_trace.get("rerank", {}).get("fallback"):
+        warnings.append("rerank unavailable, kept first-stage hybrid ranking")
     trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked_tuples)})
     if trace_level == "full":
         trace.append(
@@ -1931,26 +2108,18 @@ def query_index(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
-        return _query_locked(
-            root,
-            query,
-            limit,
-            path_prefix,
-            include_journal,
-            concept_type,
-            include_draft,
-            include_deprecated,
-            trace_level,
-            active_prefixes,
-            ignore_default_prefixes,
-            sort_by,
-            since_ts,
-            until_ts,
-        )
+    return _query_locked(
+        root, query, limit, path_prefix, include_journal, concept_type,
+        include_draft, include_deprecated, trace_level, active_prefixes,
+        ignore_default_prefixes, sort_by, since_ts, until_ts,
+        embedding_config, rerank_config,
+    )
 
 
 def _query_locked(
@@ -1968,6 +2137,8 @@ def _query_locked(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
@@ -1989,7 +2160,30 @@ def _query_locked(
     now_ts = now_dt.timestamp()
     trace: list[dict[str, Any]] = [{"stage": "scope", "wiki_root": str(root), "path_prefixes": list(prefixes)}]
 
+    from concurrent.futures import ThreadPoolExecutor
+    from . import vector
+    vector_cfg = embedding_config or vector.load_embedding_config()
+    dense_candidates: list[dict[str, Any]] | None = None
+    dense_error: Exception | None = None
+    should_run_dense = bool(
+        query.strip() and sort_by == "relevance"
+        and vector_cfg.enabled and (root / ".okf" / "vectors.sqlite3").is_file()
+    )
     with connect(database, read_only=True) as connection:
+        allowed_rows = connection.execute(
+            "SELECT documents.path FROM documents" +
+            ((" WHERE " + " AND ".join(filters)) if filters else ""),
+            parameters,
+        ).fetchall()
+        allowed_paths = {row["path"] for row in allowed_rows}
+        if active_prefixes:
+            allowed_paths = {
+                row["path"] for row in connection.execute(
+                    "SELECT path, stale_after FROM documents WHERE path IN (%s)" %
+                    ",".join("?" for _ in allowed_paths), list(allowed_paths)
+                )
+                if not is_stale(row["stale_after"], now=now_dt, v03=config.v03)
+            } if allowed_paths else set()
         stats_row = (
             connection.execute(
                 """SELECT COUNT(*) AS n,
@@ -2000,11 +2194,37 @@ def _query_locked(
             if query.strip()
             else None
         )
-        ranked, candidate_count, q_toks, fuzzy_notes = _rank_single_query(
-            connection, config, query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, sort_by
-        )
+        if should_run_dense:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                dense_future = executor.submit(
+                    vector.rank_dense_queries, root, [query.strip()],
+                    embedding_config=vector_cfg, allowed_paths=allowed_paths,
+                )
+                ranked, candidate_count, q_toks, fuzzy_notes = _rank_single_query(
+                    connection, config, query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, sort_by
+                )
+                try:
+                    dense_candidates = dense_future.result()
+                except Exception as exc:
+                    dense_error = exc
+        else:
+            ranked, candidate_count, q_toks, fuzzy_notes = _rank_single_query(
+                connection, config, query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, sort_by
+            )
 
-    results, warnings = _format_ranked_results(ranked[:limit], config)
+    if sort_by == "relevance" and query.strip():
+        ranked, semantic_trace, hybrid_scores = _hybridize_ranked(
+            root, ranked, [query.strip()], embedding_config=embedding_config,
+            rerank_config=rerank_config, allowed_paths=allowed_paths,
+            dense_candidates=dense_candidates, dense_error=dense_error,
+        )
+    else:
+        semantic_trace = {
+            "stage": "semantic", "enabled": bool(vector_cfg.enabled), "used": False,
+            "fallback": None, "latency_ms": 0.0, "cache_hits": 0, "vector_docs": 0,
+        }
+        hybrid_scores = {}
+    results, warnings = _format_ranked_results(ranked[:limit], config, hybrid_scores)
     lexical_trace: dict[str, Any] = {
         "stage": "lexical",
         "tokens": q_toks,
@@ -2015,6 +2235,18 @@ def _query_locked(
     if fuzzy_notes:
         lexical_trace["fuzzy_expanded"] = fuzzy_notes
     trace.append(lexical_trace)
+    rerank_mode = str((rerank_config or __import__("okf_retrieval.vector", fromlist=["load_rerank_config"]).load_rerank_config()).mode)
+    if semantic_trace["enabled"] or rerank_mode != "off":
+        trace.append(semantic_trace)
+        trace.append(semantic_trace.get("rerank", {
+            "stage": "rerank", "mode": rerank_mode, "triggered": False,
+            "used": False, "fallback": None, "latency_ms": 0.0,
+            "candidate_count": len(ranked),
+        }))
+    if semantic_trace.get("fallback"):
+        warnings.append("semantic search unavailable, fell back to lexical search")
+    if semantic_trace.get("rerank", {}).get("fallback"):
+        warnings.append("rerank unavailable, kept first-stage hybrid ranking")
     trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked)})
     if trace_level == "full":
         trace.append(

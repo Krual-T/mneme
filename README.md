@@ -71,6 +71,25 @@ work = "/path/to/your/work/memory"
 
 `mneme-mcp-http` keeps its OAuth-protected listener unchanged by default. To also expose a second, unauthenticated listener for clients on the same machine, set `MNEME_MCP_LOCAL_PORT` (or pass `--local-port`); it binds only to `127.0.0.1` and uses `/mneme/mcp` by default. Set `MNEME_MCP_LOCAL_PATH` (or `--local-path`) to change that route. The local listener rejects reverse-proxy forwarding headers and does not expose OAuth endpoints.
 
+## Optional hybrid retrieval
+
+BM25F remains the default. Add `[embedding]` to `config.toml` to enable the cloud embedding cache, and add `[rerank]` with `mode = "auto"` or `"always"` when a second-stage rerank is useful. `MNEME_EMBEDDING_ENABLED=0` and `MNEME_RERANK_MODE=off` restore lexical-only behavior.
+
+```toml
+[embedding]
+enabled = true
+provider = "dashscope" # or "openai"
+model = "qwen3.7-text-embedding"
+api_key_env = "MNEME_EMBEDDING_API_KEY"
+
+[rerank]
+mode = "auto" # off, auto, always
+provider = "dashscope"
+api_key_env = "MNEME_RERANK_API_KEY"
+```
+
+Build vectors outside the search hot path with `wiki-retrieval embed --wiki-root PATH`; `wiki-retrieval sync --embed` performs lexical sync followed by incremental vector embedding. `wiki-retrieval status` reports the read-only `vectors` summary. Search results can include `matched_section` for a long-document section and its score fields are `lexical`, `semantic`, and `rerank`.
+
 ## Development & Tests
 
 ```bash

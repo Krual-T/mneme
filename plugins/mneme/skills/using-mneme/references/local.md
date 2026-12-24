@@ -18,6 +18,17 @@ wiki-retrieval validate --wiki-root "${BUNDLE:?请先指定记忆包绝对路径
 wiki-retrieval sync --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}"
 ```
 
+可选向量检索使用独立的 `.okf/vectors.sqlite3`，不会改变词法索引 schema：
+
+```bash
+wiki-retrieval embed --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --format json
+wiki-retrieval embed --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --force
+wiki-retrieval sync --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --embed
+wiki-retrieval status --wiki-root "${BUNDLE:?请先指定记忆包绝对路径}" --format json
+```
+
+`[embedding]` 未配置时默认关闭；配置节存在但省略 `enabled` 时默认开启。`[rerank]` 默认 `off`，配置节存在但省略 `mode` 时默认 `auto`。环境变量覆盖同名连接参数，密钥只从 `api_key_env` 指向的环境变量读取。检索热路径只编码查询，文档向量由 `embed` 或 `sync --embed` 增量生成。
+
 ## 持久原件引用
 
 - 需要长期引用的大体积原件（PDF 原文、录音、快照包等）存放在本机对象存储，业务资产留在各自项目或服务器。
