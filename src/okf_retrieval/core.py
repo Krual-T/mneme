@@ -1272,6 +1272,22 @@ def status_index(
             payload["built_at"] = values.get("built_at")
             payload["documents"] = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
         payload["fresh"] = _sources_fresh(database, config, root)
+    vectors_path = root / ".okf" / "vectors.sqlite3"
+    vector_info: dict[str, Any] = {
+        "exists": vectors_path.is_file(), "model": None, "dimension": None,
+        "chunks": 0, "documents": 0,
+    }
+    if vectors_path.is_file():
+        try:
+            with sqlite3.connect(vectors_path) as connection:
+                meta = {row[0]: row[1] for row in connection.execute("SELECT key,value FROM vec_meta")}
+                vector_info["model"] = meta.get("model")
+                vector_info["dimension"] = int(meta["dimension"]) if meta.get("dimension") else None
+                vector_info["chunks"] = int(connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+                vector_info["documents"] = int(connection.execute("SELECT COUNT(DISTINCT doc_path) FROM chunks").fetchone()[0])
+        except (OSError, sqlite3.Error, ValueError):
+            vector_info["exists"] = False
+    payload["vectors"] = vector_info
     if changed is not None:
         payload["changed"] = changed
     if removed is not None:
@@ -1534,44 +1550,26 @@ def search_index(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     cleaned = [q.strip() for q in queries if q.strip()]
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
-        if len(cleaned) <= 1:
-            return _query_locked(
-                root,
-                cleaned[0] if cleaned else "",
-                limit,
-                path_prefix,
-                include_journal,
-                concept_type,
-                include_draft,
-                include_deprecated,
-                trace_level,
-                active_prefixes,
-                ignore_default_prefixes,
-                sort_by,
-                since_ts,
-                until_ts,
-            )
-        return _search_multi_locked(
-            root,
-            cleaned,
-            limit,
-            path_prefix,
-            include_journal,
-            concept_type,
-            include_draft,
-            include_deprecated,
-            trace_level,
-            active_prefixes,
-            ignore_default_prefixes,
-            sort_by,
-            since_ts,
-            until_ts,
+    if len(cleaned) <= 1:
+        return _query_locked(
+            root, cleaned[0] if cleaned else "", limit, path_prefix, include_journal,
+            concept_type, include_draft, include_deprecated, trace_level,
+            active_prefixes, ignore_default_prefixes, sort_by, since_ts, until_ts,
+            embedding_config, rerank_config,
         )
+    return _search_multi_locked(
+        root, cleaned, limit, path_prefix, include_journal, concept_type,
+        include_draft, include_deprecated, trace_level, active_prefixes,
+        ignore_default_prefixes, sort_by, since_ts, until_ts,
+        embedding_config, rerank_config,
+    )
 
 
 def _rank_single_query(
@@ -1756,6 +1754,7 @@ def _build_query_filters(
 def _format_ranked_results(
     ranked_slice: list[tuple[float, float, float, sqlite3.Row, list[str], bool]],
     config: Config,
+    hybrid_scores: dict[str, tuple[float | None, float | None, str | None]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -1790,13 +1789,92 @@ def _format_ranked_results(
                         else {}
                     ),
                 },
-                "scores": {"lexical": round(score, 6), "semantic": None},
+                "scores": {
+                    "lexical": round(score, 6),
+                    "semantic": (round(hybrid_scores[row["path"]][0], 6)
+                                 if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None))[0] is not None
+                                 else None),
+                    "rerank": (round(hybrid_scores[row["path"]][1], 6)
+                               if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None))[1] is not None
+                               else None),
+                },
                 "matched": list(dict.fromkeys(reasons)),
             }
         )
+        if hybrid_scores and hybrid_scores.get(row["path"], (None, None, None))[2]:
+            results[-1]["matched_section"] = hybrid_scores[row["path"]][2]
     if not results:
         warnings.append("no sufficiently relevant Wiki document found")
     return results, list(dict.fromkeys(warnings))
+
+
+def _hybridize_ranked(
+    root: Path,
+    ranked: list[tuple[float, float, float, sqlite3.Row, list[str], bool]],
+    query_list: list[str],
+    *,
+    embedding_config: Any | None,
+    rerank_config: Any | None,
+) -> tuple[list[tuple[float, float, float, sqlite3.Row, list[str], bool]], dict[str, Any], dict[str, tuple[float | None, float | None, str | None]]]:
+    """Apply optional dense retrieval outside the lexical bundle lock."""
+    from . import vector
+
+    cfg = embedding_config or vector.load_embedding_config()
+    trace: dict[str, Any] = {
+        "stage": "semantic", "enabled": bool(cfg.enabled), "used": False,
+        "fallback": None, "latency_ms": 0.0, "cache_hits": 0, "vector_docs": 0,
+    }
+    if not cfg.enabled or not (root / ".okf" / "vectors.sqlite3").is_file():
+        return ranked, trace, {}
+    started = time.monotonic()
+    try:
+        dense = vector.rank_dense_queries(root, query_list, embedding_config=cfg)
+        trace["used"] = bool(dense)
+        trace["vector_docs"] = len(dense)
+        lexical = [
+            {"path": row["path"], "lexical": score, "reasons": reasons,
+             "tie_ts": tie_ts, "row": row, "updated_at_ts": updated_ts}
+            for score, updated_ts, tie_ts, row, reasons, _stale in ranked
+        ]
+        known = {item["path"] for item in lexical}
+        if dense:
+            with connect(runtime_paths(root)[1], read_only=True) as connection:
+                extra = {
+                    row["path"]: row for row in connection.execute(
+                        "SELECT * FROM documents WHERE path IN (%s)" %
+                        ",".join("?" for _ in dense), [item["path"] for item in dense]
+                    )
+                }
+            for item in dense:
+                if item["path"] not in known and item["path"] in extra:
+                    row = extra[item["path"]]
+                    lexical.append({"path": item["path"], "lexical": 0.0, "reasons": [],
+                                    "tie_ts": float(row["updated_at_ts"] or 0.0), "row": row,
+                                    "updated_at_ts": float(row["updated_at_ts"] or 0.0)})
+        fused = vector.fuse_hybrid_single_query(lexical, dense, cfg,
+                                                indexed_vec_paths={item["path"] for item in dense})
+        rerank_cfg = rerank_config or vector.load_rerank_config()
+        docs = {item["path"]: item["row"] for item in lexical}
+        fused = vector.rerank_candidates(root, fused, query_list,
+                                         rerank_config=rerank_cfg, documents=docs)
+        output: list[tuple[float, float, float, sqlite3.Row, list[str], bool]] = []
+        for item in fused:
+            row = docs.get(item["path"])
+            if row is None:
+                continue
+            reasons = list(dict.fromkeys(item.get("reasons", [])))
+            if item.get("semantic") is not None:
+                reasons.append("semantic")
+            output.append((float(item.get("score", 0.0)), float(row["updated_at_ts"] or 0.0),
+                           float(item.get("tie_ts", 0.0)), row, reasons,
+                           is_stale(row["stale_after"], v03=load_config(root).v03)))
+        trace["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
+        scores = {item["path"]: (item.get("semantic"), item.get("rerank"), item.get("matched_section")) for item in fused}
+        return output, trace, scores
+    except Exception as exc:
+        trace["fallback"] = type(exc).__name__
+        trace["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
+        return ranked, trace, {}
 
 
 def _search_multi_locked(
@@ -1814,6 +1892,8 @@ def _search_multi_locked(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
@@ -1890,8 +1970,14 @@ def _search_multi_locked(
         (entry["rrf"] if sort_by == "relevance" else entry["best_score"], entry["updated_ts"], entry["tie_ts"], entry["row"], entry["reasons"], entry["stale"])
         for entry in fused_entries
     ]
-    results, warnings = _format_ranked_results(ranked_tuples[:limit], config)
+    ranked_tuples, semantic_trace, hybrid_scores = _hybridize_ranked(
+        root, ranked_tuples, queries, embedding_config=embedding_config,
+        rerank_config=rerank_config,
+    )
+    results, warnings = _format_ranked_results(ranked_tuples[:limit], config, hybrid_scores)
     trace.append({"stage": "lexical", "fusion": "rrf", "rrf_k": RRF_K, "sub_queries": sub_traces})
+    if semantic_trace["enabled"]:
+        trace.append(semantic_trace)
     trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked_tuples)})
     if trace_level == "full":
         trace.append(
@@ -1931,26 +2017,18 @@ def query_index(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     root = discover_wiki_root(explicit=wiki_root)
     with bundle_lock(root):
         _sync_locked(root, checking_read=True)
-        return _query_locked(
-            root,
-            query,
-            limit,
-            path_prefix,
-            include_journal,
-            concept_type,
-            include_draft,
-            include_deprecated,
-            trace_level,
-            active_prefixes,
-            ignore_default_prefixes,
-            sort_by,
-            since_ts,
-            until_ts,
-        )
+    return _query_locked(
+        root, query, limit, path_prefix, include_journal, concept_type,
+        include_draft, include_deprecated, trace_level, active_prefixes,
+        ignore_default_prefixes, sort_by, since_ts, until_ts,
+        embedding_config, rerank_config,
+    )
 
 
 def _query_locked(
@@ -1968,6 +2046,8 @@ def _query_locked(
     sort_by: str = "relevance",
     since_ts: float | None = None,
     until_ts: float | None = None,
+    embedding_config: Any | None = None,
+    rerank_config: Any | None = None,
 ) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be at least 1")
@@ -2004,7 +2084,11 @@ def _query_locked(
             connection, config, query, filters, parameters, active_prefixes, stats_row, now_dt, now_ts, sort_by
         )
 
-    results, warnings = _format_ranked_results(ranked[:limit], config)
+    ranked, semantic_trace, hybrid_scores = _hybridize_ranked(
+        root, ranked, [query] if query.strip() else [], embedding_config=embedding_config,
+        rerank_config=rerank_config,
+    )
+    results, warnings = _format_ranked_results(ranked[:limit], config, hybrid_scores)
     lexical_trace: dict[str, Any] = {
         "stage": "lexical",
         "tokens": q_toks,
@@ -2015,6 +2099,14 @@ def _query_locked(
     if fuzzy_notes:
         lexical_trace["fuzzy_expanded"] = fuzzy_notes
     trace.append(lexical_trace)
+    rerank_mode = str((rerank_config or __import__("okf_retrieval.vector", fromlist=["load_rerank_config"]).load_rerank_config()).mode)
+    if semantic_trace["enabled"] or rerank_mode != "off":
+        trace.append(semantic_trace)
+        trace.append({
+            "stage": "rerank", "mode": rerank_mode, "triggered": False,
+            "used": False, "fallback": None, "latency_ms": 0.0,
+            "candidate_count": len(ranked),
+        })
     trace.append({"stage": "rank", "result_count": len(results), "total_matched": len(ranked)})
     if trace_level == "full":
         trace.append(

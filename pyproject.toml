@@ -21,6 +21,7 @@ mneme-context = "okf_retrieval.context:main"
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.12,<2"]
+vector = ["numpy>=1.26"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/okf_retrieval"]

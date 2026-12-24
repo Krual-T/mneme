@@ -23,6 +23,8 @@ Mneme 是基于 OKF 0.3 的本地 Markdown 长期记忆系统，记忆包分层�
 - `mneme_graph(path, vault=null)`：改名、拆页或停用前查入链，同时检查入链和出链。
 - `mneme_validate(vault=null)`：修改或新建 Markdown 页面后校验 OKF 0.3 页头、链接与结构完整性。细节见 [读写与本地核查](references/local.md)。
 
+启用 `[embedding]` 后，`mneme_search` 会在词法结果上叠加已落盘的语义向量；`[rerank] mode = "auto"` 只对歧义候选调用门控重排。长文档命中章节时结果带 `matched_section`，可原样传给 `mneme_read(mode="section", section=...)`。配置与建库命令见 [读写与本地核查](references/local.md)。
+
 ## 每次协作的四步动作
 
 1. **先接背景**：新会话读入注入的 `self.md`、`you.md`、`collaboration.md`、`recent.md`；缺上下文时主动用 `mneme_search` 查相关项目、设备或最近经历。
