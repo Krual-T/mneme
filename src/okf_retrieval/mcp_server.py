@@ -381,7 +381,15 @@ def search_bundle(
     try:
         from . import vector
         vector_cfg = vector.load_embedding_config()
-        if vector_cfg.enabled and vector_cfg.auto_embed_debounce_s > 0:
+        vector_status = vector.VectorStore(target).status()
+        index_path = core.runtime_paths(target)[1]
+        stale_vectors = (
+            not vector_status["exists"]
+            or vector_status["documents"] < int(core.status_index(target).get("documents", 0))
+            or (index_path.exists() and vector_status["exists"] and
+                index_path.stat().st_mtime_ns > (target / ".okf" / "vectors.sqlite3").stat().st_mtime_ns)
+        )
+        if vector_cfg.enabled and vector_cfg.auto_embed_debounce_s > 0 and stale_vectors:
             vector.schedule_background_embed(
                 target, delay=vector_cfg.auto_embed_debounce_s,
                 embedding_config=vector_cfg,

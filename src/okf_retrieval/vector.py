@@ -145,7 +145,12 @@ def clean_markdown_for_embedding(body: str) -> str:
     lines = body.splitlines()
     out: list[str] = []; in_code = False; lang = ""; code: list[str] = []
     for line in lines:
-        if re.match(r"^\s*延伸阅读[\u3000\s].*$", line) or re.match(r"^\s*\[《[^》]+》的完整记录和引用\]\([^)]+\)\s*$", line) or re.match(r"^\s*conversation://", line): continue
+        if re.match(r"^\s*延伸阅读(?:[\u3000\s:：]|$).*$", line):
+            continue
+        if re.match(r"^\s*\[[^\]]+\]\(conversation://[^)]*\)\s*$", line):
+            continue
+        if re.match(r"^\s*conversation://", line):
+            continue
         fence = re.match(r"^\s*```([^\s`]*)", line)
         if fence and not in_code: in_code, lang, code = True, fence.group(1), []; continue
         if in_code and re.match(r"^\s*```", line):
@@ -160,7 +165,7 @@ def clean_markdown_for_embedding(body: str) -> str:
         if line.strip().startswith("|"): line = " | ".join(part.strip() for part in line.strip().strip("|").split("|"))
         out.append(line)
     text = "\n".join(out)
-    text = re.sub(r"\A\s*#\s+([^\n]+)\n+\s*#\s+\1\s*\n", r"# \1\n", text, flags=re.I)
+    text = re.sub(r"\A\s*#\s+[^\n]+\n+", "", text, count=1)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -217,16 +222,33 @@ def build_chunks_for_document(doc_row: Mapping[str, Any], *, split_threshold: in
 def extract_rerank_passage(doc_row: Mapping[str, Any], query: str, *, matched_section: str = "", max_chars: int = 1400) -> str:
     body = clean_markdown_for_embedding(str(_doc_value(doc_row, "body_text", _doc_value(doc_row, "body", "")))); path = str(_doc_value(doc_row, "path")); title = str(_doc_value(doc_row, "title", Path(path).stem)); abstract = str(_doc_value(doc_row, "abstract", "")); prefix = f"[path] {path} [type] {_doc_value(doc_row, 'concept_type', _doc_value(doc_row, 'type', ''))} {title}\n"
     if matched_section:
-        raw = str(_doc_value(doc_row, "body_text", _doc_value(doc_row, "body", ""))); match = re.search(rf"^##\s+{re.escape(matched_section)}\s*$", raw, re.M)
-        if match: body = clean_markdown_for_embedding(raw[match.start():])
-        return (prefix + f"章节: {matched_section}\n摘要: {abstract}\n" + body)[:max_chars]
+        raw = str(_doc_value(doc_row, "body_text", _doc_value(doc_row, "body", "")))
+        match = re.search(rf"^(#{2,3})\s+{re.escape(matched_section)}\s*$", raw, re.M)
+        if match:
+            level = len(match.group(1))
+            end = len(raw)
+            for heading in re.finditer(r"^(#{1,6})\s+.+?$", raw[match.end():], re.M):
+                if len(heading.group(1)) <= level:
+                    end = match.end() + heading.start()
+                    break
+            body = clean_markdown_for_embedding(raw[match.start():end])
+        text = prefix + f"章节: {matched_section}\n摘要: {abstract}\n" + body
+        return text[:max_chars]
     text = prefix + (f"摘要: {abstract}\n" if abstract else "") + body
     if len(text) <= max_chars: return text
-    terms = re.findall(r"[\w\u3400-\u9fff]+", query.lower()); lines = body.splitlines(); best = (0, 0)
-    for i in range(len(lines)):
-        score = sum(lines[j].lower().count(t) for j in range(i, min(len(lines), i + 12)) for t in terms)
-        if score > best[0]: best = (score, i)
-    window = "\n".join(lines[best[1]:]); return (prefix + (f"摘要: {abstract}\n" if abstract else "") + window)[:max_chars]
+    terms = re.findall(r"[\w\u3400-\u9fff]+", query.lower())
+    best_pos, best_score = 0, -1
+    lowered = body.lower()
+    for term in terms:
+        pos = lowered.find(term)
+        if pos >= 0:
+            score = lowered.count(term)
+            if score > best_score:
+                best_pos, best_score = pos, score
+    header = prefix + (f"摘要: {abstract}\n" if abstract else "")
+    budget = max(1, max_chars - len(header))
+    start = max(0, min(best_pos - budget // 3, max(0, len(body) - budget)))
+    return header + body[start:start + budget]
 
 
 class CircuitBreaker:
@@ -238,10 +260,10 @@ class CircuitBreaker:
             return False
     def success(self) -> None:
         with self._lock: self.count = 0; self.opened_at = 0.0
-    def failure(self) -> None:
+    def failure(self, *, immediate: bool = False) -> None:
         with self._lock:
             self.count += 1
-            if self.count >= self.failures: self.opened_at = time.monotonic()
+            if immediate or self.count >= self.failures: self.opened_at = time.monotonic()
 
 
 class VectorStore:
@@ -278,15 +300,22 @@ class _HttpClient:
     _local = threading.local()
     def __init__(self, base_url: str, api_key: str, timeout_ms: int, bypass_proxy: bool = True, proxy: str = ""): self.url = urlparse(base_url); self.api_key = api_key; self.timeout = timeout_ms / 1000; self.bypass_proxy = bypass_proxy; self.proxy = proxy
     def post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        target = urlparse(self.proxy) if self.proxy and not self.bypass_proxy else self.url
-        host = target.hostname or ""; port = target.port or (443 if target.scheme == "https" else 80); path = self.url.path or "/"; conn_key = (host, port, target.scheme)
+        target = urlparse(self.proxy) if self.proxy else self.url
+        host = target.hostname or ""; port = target.port or (443 if target.scheme == "https" else 80)
+        path = self.url.path or "/"
+        if self.proxy:
+            path = self.url.geturl()
+        conn_key = (host, port, target.scheme, path)
         conn = getattr(self._local, "conn", None)
         if conn is None or getattr(self._local, "key", None) != conn_key:
             conn = http.client.HTTPSConnection(host, port, timeout=self.timeout) if target.scheme == "https" else http.client.HTTPConnection(host, port, timeout=self.timeout); self._local.conn, self._local.key = conn, conn_key
         try:
             conn.request("POST", path + (("?" + self.url.query) if self.url.query else ""), json.dumps(payload, ensure_ascii=False).encode(), {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", "Connection": "keep-alive"})
             response = conn.getresponse(); data = response.read()
-            if response.status >= 400: raise RuntimeError(f"HTTP {response.status}")
+            if response.status >= 400:
+                error = RuntimeError(f"HTTP {response.status}")
+                error.status = response.status  # type: ignore[attr-defined]
+                raise error
             return json.loads(data.decode("utf-8"))
         except Exception:
             try: conn.close()
@@ -295,13 +324,26 @@ class _HttpClient:
             raise
 
 
-_embed_breaker = CircuitBreaker(); _rerank_breaker = CircuitBreaker(); _query_cache: OrderedDict[tuple[Any, ...], list[list[float]]] = OrderedDict(); _cache_lock = threading.Lock()
+_breakers: dict[tuple[str, str], CircuitBreaker] = {}
+_breakers_lock = threading.Lock()
+_embed_breaker = CircuitBreaker(); _rerank_breaker = CircuitBreaker()
+_query_cache: OrderedDict[tuple[Any, ...], list[list[float]]] = OrderedDict(); _cache_lock = threading.Lock()
+_matrix_cache: dict[tuple[str, int, int], tuple[list[dict[str, Any]], int, Any]] = {}
+_matrix_cache_lock = threading.Lock()
+_usage_local = threading.local()
 
 def _api_key(env_name: str, fallback: str | None = None) -> str: return os.environ.get(env_name, "") or (os.environ.get(fallback, "") if fallback else "")
 
+
+def _breaker(kind: str, provider: str, base_url: str) -> CircuitBreaker:
+    key = (kind, provider + "|" + base_url)
+    with _breakers_lock:
+        return _breakers.setdefault(key, CircuitBreaker())
+
 def _embedding_request(texts: list[str], cfg: EmbeddingConfig, text_type: str) -> list[list[float]]:
     key = _api_key(cfg.api_key_env)
-    if not key or not _embed_breaker.allow(): raise RuntimeError("embedding unavailable")
+    breaker = _breaker("embedding", cfg.provider, cfg.base_url)
+    if not key or not breaker.allow(): raise RuntimeError("embedding unavailable")
     client = _HttpClient(cfg.base_url, key, cfg.query_timeout_ms if text_type == "query" else cfg.embed_timeout_ms, cfg.bypass_proxy, cfg.proxy)
     if cfg.provider == "openai": payload = {"model": cfg.model, "input": texts, "dimensions": cfg.dimension}
     else:
@@ -313,8 +355,18 @@ def _embedding_request(texts: list[str], cfg: EmbeddingConfig, text_type: str) -
         if cfg.provider == "openai": items = sorted(data.get("data", []), key=lambda x: x.get("index", 0)); vectors = [x["embedding"] for x in items]
         else: items = sorted(data.get("output", {}).get("embeddings", []), key=lambda x: x.get("text_index", 0)); vectors = [x["embedding"] for x in items]
         if len(vectors) != len(texts): raise RuntimeError("embedding response length mismatch")
-        _embed_breaker.success(); return vectors
-    except Exception: _embed_breaker.failure(); raise
+        usage = data.get("usage", {}) if isinstance(data, dict) else {}
+        _usage_local.total_tokens = int(usage.get("total_tokens", 0) or 0)
+        _embed_breaker.success(); breaker.success(); return vectors
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        breaker.failure(immediate=status in {401, 403})
+        _embed_breaker.failure(immediate=status in {401, 403})
+        with _cache_lock:
+            for cache_key in list(_query_cache):
+                if cache_key[:3] == (cfg.provider, cfg.model, cfg.dimension):
+                    _query_cache.pop(cache_key, None)
+        raise
 
 
 def _norm(v: list[float]) -> list[float]:
@@ -333,6 +385,7 @@ def embed_bundle(wiki_root: Path, *, force: bool = False, embedding_config: Embe
     runtime = root / ".okf"; core.secure_runtime(runtime); vdb = runtime / "vectors.sqlite3"; lock = runtime / "vectors.lock"
     if vdb.is_symlink() or lock.is_symlink():
         raise ValueError("vector index files must not be symbolic links")
+    tokens = 0
     with lock.open("a+") as fh:
         os.fchmod(fh.fileno(), 0o600); import fcntl; fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         conn = sqlite3.connect(vdb); conn.execute("CREATE TABLE IF NOT EXISTS vec_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)"); conn.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id TEXT PRIMARY KEY,doc_path TEXT NOT NULL,section_heading TEXT NOT NULL DEFAULT '',chunk_kind TEXT NOT NULL,text_hash TEXT NOT NULL,char_len INTEGER NOT NULL,embedding BLOB NOT NULL,updated_at_ts REAL NOT NULL)"); conn.execute("CREATE INDEX IF NOT EXISTS chunks_doc_path ON chunks(doc_path)"); conn.execute("CREATE INDEX IF NOT EXISTS chunks_text_hash ON chunks(text_hash)")
@@ -347,30 +400,63 @@ def embed_bundle(wiki_root: Path, *, force: bool = False, embedding_config: Embe
             blob = row[1] if row and row[0] == c.text_hash else existing_hash.get(c.text_hash)
             if blob is not None and len(blob) == cfg.dimension * 2: conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id,c.doc_path,c.section_heading,c.chunk_kind,c.text_hash,c.char_len,blob,c.updated_at_ts)); reused += 1
             else: pending.append(c)
-        for i in range(0, len(pending), cfg.batch_size):
-            batch = pending[i:i+cfg.batch_size]; vectors = _embedding_request([c.text for c in batch], cfg, "document")
-            for c, v in zip(batch, vectors):
-                blob = struct.pack("<" + "e" * cfg.dimension, *_norm(v)); conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id,c.doc_path,c.section_heading,c.chunk_kind,c.text_hash,c.char_len,blob,c.updated_at_ts)); embedded += 1
-            conn.commit()
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        batches = [pending[i:i + cfg.batch_size] for i in range(0, len(pending), cfg.batch_size)]
+        def embed_batch(batch: list[ChunkSpec]) -> tuple[list[ChunkSpec], list[list[float]], int]:
+            last: Exception | None = None
+            for attempt in range(3):
+                try:
+                    vectors = _embedding_request([c.text for c in batch], cfg, "document")
+                    return batch, vectors, int(getattr(_usage_local, "total_tokens", 0))
+                except Exception as exc:
+                    last = exc
+                    status = getattr(exc, "status", None)
+                    if status not in {429, 500, 502, 503, 504} and not isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+                        break
+                    if attempt < 2:
+                        time.sleep(0.2 * (2 ** attempt))
+            raise last or RuntimeError("embedding batch failed")
+        with ThreadPoolExecutor(max_workers=cfg.max_concurrency) as pool:
+            futures = [pool.submit(embed_batch, batch) for batch in batches]
+            for future in as_completed(futures):
+                batch, vectors, batch_tokens = future.result()
+                tokens += batch_tokens
+                for c, v in zip(batch, vectors):
+                    blob = struct.pack("<" + "e" * cfg.dimension, *_norm(v)); conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id,c.doc_path,c.section_heading,c.chunk_kind,c.text_hash,c.char_len,blob,c.updated_at_ts)); embedded += 1
+                conn.commit()
         removed = len(old_ids - wanted)
         conn.execute("DELETE FROM chunks WHERE chunk_id NOT IN (%s)" % (",".join("?" for _ in wanted) or "''"), tuple(wanted)); meta = {**identity,"built_at":time.strftime("%Y-%m-%dT%H:%M:%S%z"),"doc_count":str(len(rows)),"chunk_count":str(len(chunks))}; conn.execute("DELETE FROM vec_meta"); conn.executemany("INSERT INTO vec_meta VALUES (?,?)", meta.items()); conn.commit(); conn.close(); os.chmod(vdb, 0o600)
-    return {"status":"ok","model":cfg.model,"provider":cfg.provider,"dimension":cfg.dimension,"documents":len(rows),"chunks":len(chunks),"embedded":embedded,"reused":reused,"removed":max(0,int(removed)),"tokens":0,"elapsed_ms":round((time.monotonic()-started)*1000,3),"index_path":str(vdb)}
+    return {"status":"ok","model":cfg.model,"provider":cfg.provider,"dimension":cfg.dimension,"documents":len(rows),"chunks":len(chunks),"embedded":embedded,"reused":reused,"removed":max(0,int(removed)),"tokens":tokens,"elapsed_ms":round((time.monotonic()-started)*1000,3),"index_path":str(vdb)}
 
 
 def _load_vectors(root: Path) -> tuple[list[dict[str, Any]], int]:
     vdb = root / ".okf" / "vectors.sqlite3"
     if not vdb.is_file(): return [], 0
+    stat = vdb.stat()
+    cache_key = (str(vdb), stat.st_mtime_ns, stat.st_size)
+    with _matrix_cache_lock:
+        cached = _matrix_cache.get(cache_key)
+        if cached is not None:
+            return cached[0], cached[1]
     with sqlite3.connect(vdb) as conn:
         meta = dict(conn.execute("SELECT key,value FROM vec_meta")); dim = int(meta.get("dimension", 0)); rows = []
         for cid, path, heading, kind, blob, ts in conn.execute("SELECT chunk_id,doc_path,section_heading,chunk_kind,embedding,updated_at_ts FROM chunks"):
             vals = list(struct.unpack("<" + "e" * dim, blob)); rows.append({"chunk_id":cid,"path":path,"section_heading":heading,"chunk_kind":kind,"vector":vals,"tie_ts":float(ts or 0)})
+    matrix = np.asarray([row["vector"] for row in rows], dtype="float32") if np is not None and rows else None
+    with _matrix_cache_lock:
+        _matrix_cache.clear()
+        _matrix_cache[cache_key] = (rows, dim, matrix)
     return rows, dim
 
 
 def embed_bundle_queries(queries: list[str], cfg: EmbeddingConfig) -> list[list[float]]: # public helper used by core
     key = (cfg.provider,cfg.model,cfg.dimension,tuple(queries))
     with _cache_lock:
-        if key in _query_cache: value = _query_cache.pop(key); _query_cache[key] = value; return value
+        if key in _query_cache:
+            value = _query_cache.pop(key); _query_cache[key] = value
+            _usage_local.cache_hit = 1
+            return value
+    _usage_local.cache_hit = 0
     result = [_norm(v) for v in _embedding_request(queries, cfg, "query")]
     with _cache_lock:
         _query_cache[key] = result
@@ -378,12 +464,22 @@ def embed_bundle_queries(queries: list[str], cfg: EmbeddingConfig) -> list[list[
     return result
 
 
-def rank_dense_queries(root: Path, queries: list[str], *, embedding_config: EmbeddingConfig | None = None) -> list[dict[str, Any]]:
+def rank_dense_queries(
+    root: Path,
+    queries: list[str],
+    *,
+    embedding_config: EmbeddingConfig | None = None,
+    allowed_paths: set[str] | None = None,
+) -> list[dict[str, Any]]:
     cfg = embedding_config or load_embedding_config();
     if not cfg.enabled: return []
     vectors, dim = _load_vectors(root)
     if not vectors or dim != cfg.dimension: return []
     qvecs = embed_bundle_queries(queries, cfg); best: dict[str, dict[str, Any]] = {}
+    if allowed_paths is not None:
+        vectors = [item for item in vectors if item["path"] in allowed_paths]
+        if not vectors:
+            return []
     blocked: set[str] = set()
     try:
         from . import core
@@ -396,28 +492,92 @@ def rank_dense_queries(root: Path, queries: list[str], *, embedding_config: Embe
                         blocked.add(row["path"])
     except Exception:
         blocked = set()
-    for qv in qvecs:
-        for item in vectors:
+    matrix = None
+    vdb = root / ".okf" / "vectors.sqlite3"
+    try:
+        st = vdb.stat()
+        cached = _matrix_cache.get((str(vdb), st.st_mtime_ns, st.st_size))
+        matrix = cached[2] if cached else None
+    except OSError:
+        pass
+    if np is not None and matrix is not None:
+        index = {id(item): i for i, item in enumerate(_load_vectors(root)[0])}
+        selected = [index[id(item)] for item in vectors]
+        scores = matrix[selected, :] @ np.asarray(qvecs, dtype="float32").T
+        for j, item in enumerate(vectors):
             if item["path"] in blocked:
                 continue
-            cos = _dot(qv, item["vector"]); current = best.get(item["path"])
-            if current is None or cos > current["semantic"]: best[item["path"]] = {**item, "semantic": cos}
+            cos = float(np.max(scores[j, :]))
+            current = best.get(item["path"])
+            if current is None or cos > current["semantic"]:
+                best[item["path"]] = {**item, "semantic": cos}
+    else:
+        for qv in qvecs:
+            for item in vectors:
+                if item["path"] in blocked:
+                    continue
+                cos = _dot(qv, item["vector"]); current = best.get(item["path"])
+                if current is None or cos > current["semantic"]: best[item["path"]] = {**item, "semantic": cos}
+    for item in best.values():
+        if item.get("chunk_kind") == "section" and item.get("section_heading"):
+            item["matched_section"] = item["section_heading"]
+        else:
+            item["matched_section"] = None
     return sorted(best.values(), key=lambda x: (-x["semantic"], -x["tie_ts"], x["path"]))
 
 
-def fuse_hybrid_single_query(lexical_candidates: list[Mapping[str, Any]], vector_candidates: list[Mapping[str, Any]], cfg: EmbeddingConfig | None = None, *, indexed_vec_paths: set[str] | None = None) -> list[dict[str, Any]]:
-    cfg = cfg or load_embedding_config(); indexed_vec_paths = indexed_vec_paths or {str(x.get("path")) for x in vector_candidates}; vec_map = {str(x["path"]): float(x.get("semantic", x.get("cosine", 0.0))) for x in vector_candidates}; top1 = max(vec_map.values(), default=0.0); exact_names = {"exact-title-or-alias", "title-or-alias-phrase"}; result = []
+def fuse_hybrid_single_query(
+    lexical_candidates: list[Mapping[str, Any]],
+    vector_candidates: Mapping[str, Any] | list[Mapping[str, Any]],
+    cfg: EmbeddingConfig | None = None,
+    *legacy: Any,
+    indexed_vec_paths: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    # Accept the historical positional form (..., indexed_paths, cfg) while
+    # keeping the documented keyword-only indexed_vec_paths contract.
+    if legacy:
+        indexed_vec_paths = set(vector_candidates) if indexed_vec_paths is None and isinstance(vector_candidates, Mapping) else indexed_vec_paths
+        cfg = legacy[0]
+    if isinstance(vector_candidates, Mapping):
+        vector_candidates = [{"path": path, "semantic": value} for path, value in vector_candidates.items()]
+    cfg = cfg or load_embedding_config()
+    if indexed_vec_paths is None:
+        indexed_vec_paths = {str(x.get("path")) for x in vector_candidates}
+    vec_map = {
+        str(x["path"]): float(x.get("semantic", x.get("cos", x.get("cosine", 0.0))))
+        for x in vector_candidates
+    }
+    vec_details = {str(x["path"]): x for x in vector_candidates}
+    top1 = max(vec_map.values(), default=0.0); exact_names = {"exact-title-or-alias", "title-or-alias-phrase"}; result = []
     lexical_by_path = {str(x["path"]): x for x in lexical_candidates}
     ordered_paths = list(lexical_by_path)
     ordered_paths.extend(path for path in vec_map if path not in lexical_by_path)
     for lr, path in enumerate(ordered_paths, 1):
         item = lexical_by_path.get(path, {"path": path, "lexical": 0.0, "reasons": []})
-        path = str(item["path"]); lex = float(item.get("lexical", item.get("score", 0.0))); reasons = set(item.get("reasons", item.get("matched", []))); exact = bool(reasons & exact_names); cos = vec_map.get(path, 0.0)
+        path = str(item["path"]); lex = float(item.get("lexical", item.get("lex_score", item.get("score", 0.0)))); reasons = set(item.get("reasons", item.get("matched", []))); exact = bool(reasons & exact_names); cos = vec_map.get(path, 0.0)
         if path in indexed_vec_paths and not exact and lex < cfg.dual_gate_lex_floor and cos < cfg.min_cosine: continue
-        lex_conf = 1.0 if exact else max(.15, min(1.0, lex / cfg.lex_conf_ref)); score = lex_conf / (cfg.rrf_k_lex + lr) + (cfg.exact_title_bonus if exact else 0.0)
-        if cos >= cfg.min_cosine and cos >= top1 - cfg.rel_cosine_drop and lr <= 30:
-            vrank = sorted(vec_map, key=lambda p: (-vec_map[p], p)).index(path) + 1; score += (0.85 + .50 * max(0.0, min(1.0, (cos-cfg.min_cosine)/.25))) / (cfg.rrf_k_vec + vrank)
-        result.append({**item, "score": score, "lexical": lex, "semantic": cos if path in vec_map else None, "is_exact": exact, "lex_rank": lr, "tie_ts": float(item.get("tie_ts", item.get("updated_at_ts", 0.0)) or 0.0)})
+        pure_vector = path not in lexical_by_path
+        lex_conf = 1.0 if exact else max(.15, min(1.0, lex / cfg.lex_conf_ref))
+        score = 0.0 if pure_vector else lex_conf / (cfg.rrf_k_lex + lr)
+        if exact:
+            score += cfg.exact_title_bonus
+        eligible = [
+            p for p in vec_map
+            if vec_map[p] >= cfg.min_cosine and vec_map[p] >= top1 - cfg.rel_cosine_drop
+        ]
+        eligible.sort(key=lambda p: (-vec_map[p], p))
+        if cos >= cfg.min_cosine and path in eligible:
+            vrank = eligible.index(path) + 1
+            if vrank <= 30:
+                score += (0.85 + 0.50 * max(0.0, min(1.0, (cos-cfg.min_cosine)/.25))) / (cfg.rrf_k_vec + vrank)
+        detail = vec_details.get(path, {})
+        result.append({
+            **item, "score": score, "lexical": lex, "semantic": cos if path in vec_map else None,
+            "matched_section": (detail.get("matched_section") or detail.get("section_heading"))
+                if detail.get("chunk_kind") == "section" and (detail.get("matched_section") or detail.get("section_heading")) else None,
+            "is_exact": exact, "lex_rank": lr,
+            "tie_ts": float(item.get("tie_ts", item.get("updated_at_ts", detail.get("tie_ts", 0.0))) or 0.0),
+        })
     result.sort(key=lambda x: (-round(x["score"], 8), -x["tie_ts"], x["path"])); return result
 
 
@@ -432,15 +592,34 @@ def should_trigger_rerank(candidates: list[Mapping[str, Any]], cfg: RerankConfig
     return (lex_top != vec_top and vec_top is not None) or float(max(c.get("lexical", c.get("lex_score", 0)) for c in candidates)) < cfg.auto_weak_lex_threshold or float(candidates[1].get("score", 0)) / max(float(first.get("score", 0)), 1e-9) >= cfg.auto_close_score_ratio
 
 
-def episodic_decay(path: str) -> float:
-    return 0.90 if str(path).startswith("episodic/") else 1.0
+def episodic_decay(path: str, tie_ts: float = 0.0) -> float:
+    if not str(path).startswith("episodic/"):
+        return 1.0
+    try:
+        from . import core
+        event_ts = core._episodic_event_ts(str(path), float(tie_ts or 0.0))
+        age_days = max(0.0, (time.time() - event_ts) / 86400.0)
+        return max(0.90, 2.0 ** (-age_days / 45.0))
+    except Exception:
+        return 0.90
 
 
-def rerank_candidates(root: Path, candidates: list[Mapping[str, Any]], queries: list[str], *, rerank_config: RerankConfig | None = None, documents: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
-    cfg = rerank_config or load_rerank_config(); base = [dict(c) for c in candidates];
-    if not should_trigger_rerank(base, cfg): return base
+def rerank_candidates(root: Path, candidates: list[Mapping[str, Any]], queries: list[str], *, rerank_config: RerankConfig | None = None, documents: Mapping[str, Mapping[str, Any]] | None = None, return_trace: bool = False) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
+    cfg = rerank_config or load_rerank_config(); base = [dict(c) for c in candidates]
+    started = time.monotonic()
+    trace = {"stage": "rerank", "mode": cfg.mode, "triggered": False, "used": False,
+             "fallback": None, "latency_ms": 0.0, "candidate_count": len(base)}
+    def done(value: list[dict[str, Any]]) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
+        trace["latency_ms"] = round((time.monotonic() - started) * 1000, 3)
+        return (value, trace) if return_trace else value
+    if not should_trigger_rerank(base, cfg):
+        return done(base)
+    trace["triggered"] = True
     key = _api_key(cfg.api_key_env, "MNEME_EMBEDDING_API_KEY");
-    if not key or not _rerank_breaker.allow(): return base
+    breaker = _breaker("rerank", cfg.provider, cfg.base_url)
+    if not key or not breaker.allow():
+        trace["fallback"] = "circuit_open" if key else "missing_api_key"
+        return done(base)
     docs = documents or {}; chosen = base[:cfg.top_n_candidates]; passages = [extract_rerank_passage(docs.get(c["path"], c), " ; ".join(queries), matched_section=str(c.get("matched_section") or ""), max_chars=cfg.max_doc_chars) for c in chosen]
     if cfg.provider == "openai":
         payload = {"model": cfg.model, "query": " ; ".join(queries), "documents": passages,
@@ -456,9 +635,13 @@ def rerank_candidates(root: Path, candidates: list[Mapping[str, Any]], queries: 
             c["rerank"] = round(raw, 6)
             c["score"] = 1/(cfg.rrf_k + i + 1) + (cfg.rrf_weight/(cfg.rrf_k + rr[i]) if i in rr else 0) + (.012 if c.get("is_exact") else 0)
             c["score"] += .012 if c.get("verified") else 0.0
-            c["score"] *= episodic_decay(str(c.get("path", "")))
-        base[:len(chosen)] = chosen; base.sort(key=lambda c: (-round(float(c.get("score",0)),8), -float(c.get("tie_ts",0)), c.get("path",""))); _rerank_breaker.success(); return base
-    except Exception: _rerank_breaker.failure(); return base
+            c["score"] *= episodic_decay(str(c.get("path", "")), float(c.get("tie_ts", 0.0)))
+        base[:len(chosen)] = chosen; base.sort(key=lambda c: (-round(float(c.get("score",0)),8), -float(c.get("tie_ts",0)), c.get("path",""))); _rerank_breaker.success(); breaker.success(); trace["used"] = True; return done(base)
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        _rerank_breaker.failure(immediate=status in {401, 403}); breaker.failure(immediate=status in {401, 403})
+        trace["fallback"] = "http_error" if status else type(exc).__name__
+        return done(base)
 
 
 _embed_timers: dict[str, threading.Timer] = {}
@@ -476,3 +659,10 @@ def schedule_background_embed(*args: Any, **kwargs: Any) -> None:
         timer.daemon = True
         _embed_timers[key] = timer
         timer.start()
+
+
+def cancel_background_embeds() -> None:
+    with _embed_timers_lock:
+        for timer in _embed_timers.values():
+            timer.cancel()
+        _embed_timers.clear()
