@@ -2235,14 +2235,25 @@ def _query_locked(
     if fuzzy_notes:
         lexical_trace["fuzzy_expanded"] = fuzzy_notes
     trace.append(lexical_trace)
-    rerank_mode = str((rerank_config or __import__("okf_retrieval.vector", fromlist=["load_rerank_config"]).load_rerank_config()).mode)
-    if semantic_trace["enabled"] or rerank_mode != "off":
+    rerank_cfg_eff = rerank_config or vector.load_rerank_config()
+    rerank_mode = str(rerank_cfg_eff.mode)
+    rerank_trace = semantic_trace.get("rerank", {
+        "stage": "rerank", "mode": rerank_mode, "triggered": False,
+        "used": False, "fallback": None, "latency_ms": 0.0,
+        "candidate_count": len(ranked),
+    })
+    has_active_vector_stage = bool(
+        embedding_config is not None
+        or rerank_config is not None
+        or semantic_trace.get("used")
+        or semantic_trace.get("fallback")
+        or rerank_trace.get("triggered")
+        or rerank_trace.get("fallback")
+        or (semantic_trace["enabled"] and (root / ".okf" / "vectors.sqlite3").is_file())
+    )
+    if has_active_vector_stage:
         trace.append(semantic_trace)
-        trace.append(semantic_trace.get("rerank", {
-            "stage": "rerank", "mode": rerank_mode, "triggered": False,
-            "used": False, "fallback": None, "latency_ms": 0.0,
-            "candidate_count": len(ranked),
-        }))
+        trace.append(rerank_trace)
     if semantic_trace.get("fallback"):
         warnings.append("semantic search unavailable, fell back to lexical search")
     if semantic_trace.get("rerank", {}).get("fallback"):

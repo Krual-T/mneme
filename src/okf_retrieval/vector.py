@@ -711,11 +711,16 @@ _embed_timers_lock = threading.Lock()
 def schedule_background_embed(*args: Any, **kwargs: Any) -> None:
     delay = float(kwargs.pop("delay", 2.0))
     key = str(Path(args[0]).resolve()) if args else "default"
+    def _run() -> None:
+        try:
+            embed_bundle(*args, **kwargs)
+        except Exception:
+            pass
     with _embed_timers_lock:
         previous = _embed_timers.get(key)
         if previous is not None:
             previous.cancel()
-        timer = threading.Timer(delay, lambda: embed_bundle(*args, **kwargs))
+        timer = threading.Timer(delay, _run)
         timer.daemon = True
         _embed_timers[key] = timer
         timer.start()
