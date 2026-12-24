@@ -297,31 +297,84 @@ class VectorStore:
 
 
 class _HttpClient:
-    _local = threading.local()
-    def __init__(self, base_url: str, api_key: str, timeout_ms: int, bypass_proxy: bool = True, proxy: str = ""): self.url = urlparse(base_url); self.api_key = api_key; self.timeout = timeout_ms / 1000; self.bypass_proxy = bypass_proxy; self.proxy = proxy
+    _pool_lock = threading.Lock()
+    _pool: dict[tuple[str, int, str], list[http.client.HTTPConnection]] = {}
+
+    def __init__(self, base_url: str, api_key: str, timeout_ms: int, bypass_proxy: bool = True, proxy: str = ""):
+        self.url = urlparse(base_url)
+        self.api_key = api_key
+        self.timeout = timeout_ms / 1000
+        self.bypass_proxy = bypass_proxy
+        self.proxy = proxy
+
+    @classmethod
+    def _acquire(cls, conn_key: tuple[str, int, str], timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with cls._pool_lock:
+            bucket = cls._pool.get(conn_key)
+            if bucket:
+                conn = bucket.pop()
+                conn.timeout = timeout
+                return conn, True
+        host, port, scheme = conn_key
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout) if scheme == "https" else http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    @classmethod
+    def _release(cls, conn_key: tuple[str, int, str], conn: http.client.HTTPConnection) -> None:
+        with cls._pool_lock:
+            bucket = cls._pool.setdefault(conn_key, [])
+            if len(bucket) < 8:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def post(self, payload: dict[str, Any]) -> dict[str, Any]:
         target = urlparse(self.proxy) if self.proxy else self.url
-        host = target.hostname or ""; port = target.port or (443 if target.scheme == "https" else 80)
-        path = self.url.path or "/"
-        if self.proxy:
-            path = self.url.geturl()
-        conn_key = (host, port, target.scheme, path)
-        conn = getattr(self._local, "conn", None)
-        if conn is None or getattr(self._local, "key", None) != conn_key:
-            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout) if target.scheme == "https" else http.client.HTTPConnection(host, port, timeout=self.timeout); self._local.conn, self._local.key = conn, conn_key
-        try:
-            conn.request("POST", path + (("?" + self.url.query) if self.url.query else ""), json.dumps(payload, ensure_ascii=False).encode(), {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", "Connection": "keep-alive"})
-            response = conn.getresponse(); data = response.read()
-            if response.status >= 400:
-                error = RuntimeError(f"HTTP {response.status}")
-                error.status = response.status  # type: ignore[attr-defined]
-                raise error
-            return json.loads(data.decode("utf-8"))
-        except Exception:
-            try: conn.close()
-            except Exception: pass
-            self._local.conn = None
-            raise
+        host = target.hostname or ""
+        port = target.port or (443 if target.scheme == "https" else 80)
+        path = self.url.geturl() if self.proxy else (self.url.path or "/")
+        req_path = path + (("?" + self.url.query) if (not self.proxy and self.url.query) else "")
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        conn_key = (host, port, target.scheme)
+        for attempt in range(2):
+            conn, reused = self._acquire(conn_key, self.timeout)
+            try:
+                conn.request("POST", req_path, body, headers)
+                response = conn.getresponse()
+                data = response.read()
+                keep = (response.getheader("Connection") or "").lower() != "close" and not response.will_close
+                if response.status >= 400:
+                    if keep:
+                        self._release(conn_key, conn)
+                    else:
+                        conn.close()
+                    error = RuntimeError(f"HTTP {response.status}")
+                    error.status = response.status  # type: ignore[attr-defined]
+                    raise error
+                parsed = json.loads(data.decode("utf-8"))
+                if keep:
+                    self._release(conn_key, conn)
+                else:
+                    conn.close()
+                return parsed
+            except Exception as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                # Retry once transparently if an idle pooled keep-alive socket was closed by server
+                if reused and attempt == 0 and getattr(exc, "status", None) is None:
+                    continue
+                raise
+        raise RuntimeError("http request failed")
 
 
 _breakers: dict[tuple[str, str], CircuitBreaker] = {}
@@ -464,6 +517,12 @@ def embed_bundle_queries(queries: list[str], cfg: EmbeddingConfig) -> list[list[
     return result
 
 
+class _DenseResults(list):
+    def __init__(self, items: list[dict[str, Any]], *, cache_hits: int = 0) -> None:
+        super().__init__(items)
+        self.cache_hits = cache_hits
+
+
 def rank_dense_queries(
     root: Path,
     queries: list[str],
@@ -472,14 +531,16 @@ def rank_dense_queries(
     allowed_paths: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     cfg = embedding_config or load_embedding_config();
-    if not cfg.enabled: return []
-    vectors, dim = _load_vectors(root)
-    if not vectors or dim != cfg.dimension: return []
-    qvecs = embed_bundle_queries(queries, cfg); best: dict[str, dict[str, Any]] = {}
+    if not cfg.enabled: return _DenseResults([])
+    all_vectors, dim = _load_vectors(root)
+    if not all_vectors or dim != cfg.dimension: return _DenseResults([])
+    qvecs = embed_bundle_queries(queries, cfg); cache_hits = int(getattr(_usage_local, "cache_hit", 0)); best: dict[str, dict[str, Any]] = {}
     if allowed_paths is not None:
-        vectors = [item for item in vectors if item["path"] in allowed_paths]
-        if not vectors:
+        selected_pairs = [(i, item) for i, item in enumerate(all_vectors) if item["path"] in allowed_paths]
+        if not selected_pairs:
             return []
+    else:
+        selected_pairs = list(enumerate(all_vectors))
     blocked: set[str] = set()
     try:
         from . import core
@@ -501,10 +562,9 @@ def rank_dense_queries(
     except OSError:
         pass
     if np is not None and matrix is not None:
-        index = {id(item): i for i, item in enumerate(_load_vectors(root)[0])}
-        selected = [index[id(item)] for item in vectors]
-        scores = matrix[selected, :] @ np.asarray(qvecs, dtype="float32").T
-        for j, item in enumerate(vectors):
+        selected_idx = [i for i, _ in selected_pairs]
+        scores = matrix[selected_idx, :] @ np.asarray(qvecs, dtype="float32").T
+        for j, (_, item) in enumerate(selected_pairs):
             if item["path"] in blocked:
                 continue
             cos = float(np.max(scores[j, :]))
@@ -513,7 +573,7 @@ def rank_dense_queries(
                 best[item["path"]] = {**item, "semantic": cos}
     else:
         for qv in qvecs:
-            for item in vectors:
+            for _, item in selected_pairs:
                 if item["path"] in blocked:
                     continue
                 cos = _dot(qv, item["vector"]); current = best.get(item["path"])
@@ -523,7 +583,7 @@ def rank_dense_queries(
             item["matched_section"] = item["section_heading"]
         else:
             item["matched_section"] = None
-    return sorted(best.values(), key=lambda x: (-x["semantic"], -x["tie_ts"], x["path"]))
+    return _DenseResults(sorted(best.values(), key=lambda x: (-x["semantic"], -x["tie_ts"], x["path"])), cache_hits=cache_hits)
 
 
 def fuse_hybrid_single_query(
@@ -552,6 +612,12 @@ def fuse_hybrid_single_query(
     lexical_by_path = {str(x["path"]): x for x in lexical_candidates}
     ordered_paths = list(lexical_by_path)
     ordered_paths.extend(path for path in vec_map if path not in lexical_by_path)
+    eligible = [
+        p for p in vec_map
+        if vec_map[p] >= cfg.min_cosine and vec_map[p] >= top1 - cfg.rel_cosine_drop
+    ]
+    eligible.sort(key=lambda p: (-vec_map[p], p))
+    eligible_rank = {p: idx for idx, p in enumerate(eligible[:30], 1)}
     for lr, path in enumerate(ordered_paths, 1):
         item = lexical_by_path.get(path, {"path": path, "lexical": 0.0, "reasons": []})
         path = str(item["path"]); lex = float(item.get("lexical", item.get("lex_score", item.get("score", 0.0)))); reasons = set(item.get("reasons", item.get("matched", []))); exact = bool(reasons & exact_names); cos = vec_map.get(path, 0.0)
@@ -561,15 +627,9 @@ def fuse_hybrid_single_query(
         score = 0.0 if pure_vector else lex_conf / (cfg.rrf_k_lex + lr)
         if exact:
             score += cfg.exact_title_bonus
-        eligible = [
-            p for p in vec_map
-            if vec_map[p] >= cfg.min_cosine and vec_map[p] >= top1 - cfg.rel_cosine_drop
-        ]
-        eligible.sort(key=lambda p: (-vec_map[p], p))
-        if cos >= cfg.min_cosine and path in eligible:
-            vrank = eligible.index(path) + 1
-            if vrank <= 30:
-                score += (0.85 + 0.50 * max(0.0, min(1.0, (cos-cfg.min_cosine)/.25))) / (cfg.rrf_k_vec + vrank)
+        vrank = eligible_rank.get(path)
+        if vrank is not None:
+            score += (0.85 + 0.50 * max(0.0, min(1.0, (cos - cfg.min_cosine) / 0.25))) / (cfg.rrf_k_vec + vrank)
         detail = vec_details.get(path, {})
         result.append({
             **item, "score": score, "lexical": lex, "semantic": cos if path in vec_map else None,

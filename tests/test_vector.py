@@ -115,6 +115,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("MNEME_EMBEDDING_API_KEY", "test-embedding-key")
     monkeypatch.setenv("MNEME_RERANK_API_KEY", "test-rerank-key")
+    monkeypatch.delenv("MNEME_EMBEDDING_ENABLED", raising=False)
+    monkeypatch.delenv("MNEME_RERANK_MODE", raising=False)
     monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.delenv("ALL_PROXY", raising=False)
@@ -342,7 +344,13 @@ def test_query_status_and_cli_sync_embed_contract(tmp_path: Path, isolated_env, 
 
 
 def test_protocol_bodies_and_responses_for_dashscope_and_openai(tmp_path: Path, isolated_env, model_server: LocalModelServer):
-    root = make_bundle(tmp_path, {"semantic/target.md": ("Target", "semantic target")})
+    root = make_bundle(
+        tmp_path,
+        {
+            "semantic/target.md": ("Target", "semantic target"),
+            "semantic/second.md": ("Second", "semantic target second"),
+        },
+    )
     for provider in ("dashscope", "openai"):
         model_server.requests.clear()
         cfg = embedding_config(model_server, provider=provider)
