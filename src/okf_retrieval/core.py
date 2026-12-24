@@ -1818,6 +1818,7 @@ def _hybridize_ranked(
     embedding_config: Any | None,
     rerank_config: Any | None,
     allowed_paths: set[str] | None = None,
+    dense_candidates: list[dict[str, Any]] | None = None,
 ) -> tuple[list[tuple[float, float, float, sqlite3.Row, list[str], bool]], dict[str, Any], dict[str, tuple[float | None, float | None, str | None]]]:
     """Apply optional dense retrieval outside the lexical bundle lock."""
     from . import vector
@@ -1831,7 +1832,9 @@ def _hybridize_ranked(
         return ranked, trace, {}
     started = time.monotonic()
     try:
-        dense = vector.rank_dense_queries(root, query_list, embedding_config=cfg, allowed_paths=allowed_paths)
+        dense = dense_candidates if dense_candidates is not None else vector.rank_dense_queries(
+            root, query_list, embedding_config=cfg, allowed_paths=allowed_paths
+        )
         trace["used"] = bool(dense)
         trace["vector_docs"] = len(dense)
         trace["cache_hits"] = int(getattr(vector._usage_local, "cache_hit", 0))
@@ -1933,6 +1936,24 @@ def _search_multi_locked(
     fused_by_path: dict[str, dict[str, Any]] = {}
     sub_traces: list[dict[str, Any]] = []
     with connect(database, read_only=True) as connection:
+        allowed_paths = {
+            row["path"] for row in connection.execute(
+                "SELECT documents.path FROM documents" +
+                ((" WHERE " + " AND ".join(filters)) if filters else ""),
+                parameters,
+            )
+        }
+    if active_prefixes and allowed_paths:
+        with connect(database, read_only=True) as connection:
+            stale_rows = connection.execute(
+                "SELECT path, stale_after FROM documents WHERE path IN (%s)" %
+                ",".join("?" for _ in allowed_paths), list(allowed_paths)
+            )
+            allowed_paths = {
+                row["path"] for row in stale_rows
+                if not is_stale(row["stale_after"], now=now_dt, v03=config.v03)
+            }
+    with connect(database, read_only=True) as connection:
         stats_row = connection.execute(
             """SELECT COUNT(*) AS n,
                AVG(len_title) AS lt, AVG(len_aliases) AS la, AVG(len_metadata) AS lm,
@@ -1946,8 +1967,20 @@ def _search_multi_locked(
                 connection, config, sub_query, filters, parameters, active_prefixes,
                 stats_row, now_dt, now_ts, "relevance",
             )
-    with ThreadPoolExecutor(max_workers=min(2, max(1, len(queries)))) as executor:
-        lexical_runs = list(executor.map(run_lexical, queries))
+    from . import vector
+    vector_cfg = embedding_config or vector.load_embedding_config()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        lexical_future = executor.map(run_lexical, queries)
+        dense_future = (
+            executor.submit(
+                vector.rank_dense_queries, root, queries,
+                embedding_config=vector_cfg, allowed_paths=allowed_paths,
+            )
+            if vector_cfg.enabled and (root / ".okf" / "vectors.sqlite3").is_file()
+            else None
+        )
+        lexical_runs = list(lexical_future)
+        dense_candidates = dense_future.result() if dense_future is not None else None
     for sub_query, lexical_result in lexical_runs:
             ranked_i, cand_count, q_toks, fz_notes = lexical_result
             sub_trace: dict[str, Any] = {
@@ -1991,26 +2024,10 @@ def _search_multi_locked(
         (entry["best_score"], entry["updated_ts"], entry["tie_ts"], entry["row"], entry["reasons"], entry["stale"])
         for entry in fused_entries
     ]
-    with connect(database, read_only=True) as connection:
-        allowed_paths = {
-            row["path"] for row in connection.execute(
-                "SELECT documents.path FROM documents" +
-                ((" WHERE " + " AND ".join(filters)) if filters else ""),
-                parameters,
-            )
-        }
-        if active_prefixes and allowed_paths:
-            stale_rows = connection.execute(
-                "SELECT path, stale_after FROM documents WHERE path IN (%s)" %
-                ",".join("?" for _ in allowed_paths), list(allowed_paths)
-            )
-            allowed_paths = {
-                row["path"] for row in stale_rows
-                if not is_stale(row["stale_after"], now=now_dt, v03=config.v03)
-            }
     ranked_tuples, semantic_trace, hybrid_scores = _hybridize_ranked(
         root, ranked_tuples, queries, embedding_config=embedding_config,
         rerank_config=rerank_config, allowed_paths=allowed_paths,
+        dense_candidates=dense_candidates,
     )
     results, warnings = _format_ranked_results(ranked_tuples[:limit], config, hybrid_scores)
     trace.append({"stage": "lexical", "fusion": "rrf", "rrf_k": RRF_K, "sub_queries": sub_traces})
