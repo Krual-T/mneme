@@ -393,10 +393,10 @@ def _breaker(kind: str, provider: str, base_url: str) -> CircuitBreaker:
     with _breakers_lock:
         return _breakers.setdefault(key, CircuitBreaker())
 
-def _embedding_request(texts: list[str], cfg: EmbeddingConfig, text_type: str) -> list[list[float]]:
+def _embedding_request(texts: list[str], cfg: EmbeddingConfig, text_type: str, *, use_breaker: bool = True) -> list[list[float]]:
     key = _api_key(cfg.api_key_env)
     breaker = _breaker("embedding", cfg.provider, cfg.base_url)
-    if not key or not breaker.allow(): raise RuntimeError("embedding unavailable")
+    if not key or (use_breaker and not breaker.allow()): raise RuntimeError("embedding unavailable")
     client = _HttpClient(cfg.base_url, key, cfg.query_timeout_ms if text_type == "query" else cfg.embed_timeout_ms, cfg.bypass_proxy, cfg.proxy)
     if cfg.provider == "openai": payload = {"model": cfg.model, "input": texts, "dimensions": cfg.dimension}
     else:
@@ -410,15 +410,18 @@ def _embedding_request(texts: list[str], cfg: EmbeddingConfig, text_type: str) -
         if len(vectors) != len(texts): raise RuntimeError("embedding response length mismatch")
         usage = data.get("usage", {}) if isinstance(data, dict) else {}
         _usage_local.total_tokens = int(usage.get("total_tokens", 0) or 0)
-        _embed_breaker.success(); breaker.success(); return vectors
+        if use_breaker:
+            _embed_breaker.success(); breaker.success()
+        return vectors
     except Exception as exc:
         status = getattr(exc, "status", None)
-        breaker.failure(immediate=status in {401, 403})
-        _embed_breaker.failure(immediate=status in {401, 403})
-        with _cache_lock:
-            for cache_key in list(_query_cache):
-                if cache_key[:3] == (cfg.provider, cfg.model, cfg.dimension):
-                    _query_cache.pop(cache_key, None)
+        if use_breaker:
+            breaker.failure(immediate=status in {401, 403})
+            _embed_breaker.failure(immediate=status in {401, 403})
+            with _cache_lock:
+                for cache_key in list(_query_cache):
+                    if cache_key[:3] == (cfg.provider, cfg.model, cfg.dimension):
+                        _query_cache.pop(cache_key, None)
         raise
 
 
@@ -441,44 +444,67 @@ def embed_bundle(wiki_root: Path, *, force: bool = False, embedding_config: Embe
     tokens = 0
     with lock.open("a+") as fh:
         os.fchmod(fh.fileno(), 0o600); import fcntl; fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        conn = sqlite3.connect(vdb); conn.execute("CREATE TABLE IF NOT EXISTS vec_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)"); conn.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id TEXT PRIMARY KEY,doc_path TEXT NOT NULL,section_heading TEXT NOT NULL DEFAULT '',chunk_kind TEXT NOT NULL,text_hash TEXT NOT NULL,char_len INTEGER NOT NULL,embedding BLOB NOT NULL,updated_at_ts REAL NOT NULL)"); conn.execute("CREATE INDEX IF NOT EXISTS chunks_doc_path ON chunks(doc_path)"); conn.execute("CREATE INDEX IF NOT EXISTS chunks_text_hash ON chunks(text_hash)")
-        old_meta = dict(conn.execute("SELECT key,value FROM vec_meta")); identity = {"vector_schema_version":"1","provider":cfg.provider,"model":cfg.model,"dimension":str(cfg.dimension),"dtype":"float16","normalize":"l2","chunker_version":"v1-adaptive-h2-2000"}; rebuild = force or any(old_meta.get(k) != v for k,v in identity.items())
-        if rebuild: conn.execute("DELETE FROM chunks")
-        chunks = [c for r in rows for c in build_chunks_for_document(r)]; reused = embedded = 0
-        old_ids = {r[0] for r in conn.execute("SELECT chunk_id FROM chunks")}
-        existing_hash: dict[str, bytes] = {r[0]: r[1] for r in conn.execute("SELECT text_hash,embedding FROM chunks")}
-        wanted = {c.chunk_id for c in chunks}; pending = []
-        for c in chunks:
-            row = conn.execute("SELECT text_hash,embedding FROM chunks WHERE chunk_id=?", (c.chunk_id,)).fetchone()
-            blob = row[1] if row and row[0] == c.text_hash else existing_hash.get(c.text_hash)
-            if blob is not None and len(blob) == cfg.dimension * 2: conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id,c.doc_path,c.section_heading,c.chunk_kind,c.text_hash,c.char_len,blob,c.updated_at_ts)); reused += 1
-            else: pending.append(c)
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        batches = [pending[i:i + cfg.batch_size] for i in range(0, len(pending), cfg.batch_size)]
-        def embed_batch(batch: list[ChunkSpec]) -> tuple[list[ChunkSpec], list[list[float]], int]:
-            last: Exception | None = None
-            for attempt in range(3):
-                try:
-                    vectors = _embedding_request([c.text for c in batch], cfg, "document")
-                    return batch, vectors, int(getattr(_usage_local, "total_tokens", 0))
-                except Exception as exc:
-                    last = exc
-                    status = getattr(exc, "status", None)
-                    if status not in {429, 500, 502, 503, 504} and not isinstance(exc, (ConnectionError, TimeoutError, OSError)):
-                        break
-                    if attempt < 2:
-                        time.sleep(0.2 * (2 ** attempt))
-            raise last or RuntimeError("embedding batch failed")
-        with ThreadPoolExecutor(max_workers=cfg.max_concurrency) as pool:
-            futures = [pool.submit(embed_batch, batch) for batch in batches]
-            for future in as_completed(futures):
-                batch, vectors, batch_tokens = future.result()
-                tokens += batch_tokens
-                for c, v in zip(batch, vectors):
-                    blob = struct.pack("<" + "e" * cfg.dimension, *_norm(v)); conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id,c.doc_path,c.section_heading,c.chunk_kind,c.text_hash,c.char_len,blob,c.updated_at_ts)); embedded += 1
+        conn = sqlite3.connect(vdb)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS vec_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS chunks(chunk_id TEXT PRIMARY KEY,doc_path TEXT NOT NULL,section_heading TEXT NOT NULL DEFAULT '',chunk_kind TEXT NOT NULL,text_hash TEXT NOT NULL,char_len INTEGER NOT NULL,embedding BLOB NOT NULL,updated_at_ts REAL NOT NULL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS chunks_doc_path ON chunks(doc_path)")
+            conn.execute("CREATE INDEX IF NOT EXISTS chunks_text_hash ON chunks(text_hash)")
+            old_meta = dict(conn.execute("SELECT key,value FROM vec_meta"))
+            identity = {"vector_schema_version": "1", "provider": cfg.provider, "model": cfg.model, "dimension": str(cfg.dimension), "dtype": "float16", "normalize": "l2", "chunker_version": "v1-adaptive-h2-2000"}
+            rebuild = force or any(old_meta.get(k) != v for k, v in identity.items())
+            if rebuild:
+                conn.execute("DELETE FROM chunks")
+                conn.execute("DELETE FROM vec_meta")
+                conn.executemany("INSERT INTO vec_meta VALUES (?,?)", identity.items())
                 conn.commit()
-        removed = len(old_ids - wanted)
-        conn.execute("DELETE FROM chunks WHERE chunk_id NOT IN (%s)" % (",".join("?" for _ in wanted) or "''"), tuple(wanted)); meta = {**identity,"built_at":time.strftime("%Y-%m-%dT%H:%M:%S%z"),"doc_count":str(len(rows)),"chunk_count":str(len(chunks))}; conn.execute("DELETE FROM vec_meta"); conn.executemany("INSERT INTO vec_meta VALUES (?,?)", meta.items()); conn.commit(); conn.close(); os.chmod(vdb, 0o600)
+            chunks = [c for r in rows for c in build_chunks_for_document(r)]; reused = embedded = 0
+            old_ids = {r[0] for r in conn.execute("SELECT chunk_id FROM chunks")}
+            existing_hash: dict[str, bytes] = {r[0]: r[1] for r in conn.execute("SELECT text_hash,embedding FROM chunks")}
+            wanted = {c.chunk_id for c in chunks}; pending = []
+            for c in chunks:
+                row = conn.execute("SELECT text_hash,embedding FROM chunks WHERE chunk_id=?", (c.chunk_id,)).fetchone()
+                blob = row[1] if row and row[0] == c.text_hash else existing_hash.get(c.text_hash)
+                if blob is not None and len(blob) == cfg.dimension * 2:
+                    conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id, c.doc_path, c.section_heading, c.chunk_kind, c.text_hash, c.char_len, blob, c.updated_at_ts))
+                    reused += 1
+                else:
+                    pending.append(c)
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            batches = [pending[i:i + cfg.batch_size] for i in range(0, len(pending), cfg.batch_size)]
+            def embed_batch(batch: list[ChunkSpec]) -> tuple[list[ChunkSpec], list[list[float]], int]:
+                last: Exception | None = None
+                for attempt in range(5):
+                    try:
+                        vectors = _embedding_request([c.text for c in batch], cfg, "document", use_breaker=False)
+                        return batch, vectors, int(getattr(_usage_local, "total_tokens", 0))
+                    except Exception as exc:
+                        last = exc
+                        status = getattr(exc, "status", None)
+                        if status not in {429, 500, 502, 503, 504} and not isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+                            break
+                        if attempt < 4:
+                            time.sleep(0.6 * (2 ** attempt))
+                raise last or RuntimeError("embedding batch failed")
+            with ThreadPoolExecutor(max_workers=cfg.max_concurrency) as pool:
+                futures = [pool.submit(embed_batch, batch) for batch in batches]
+                for future in as_completed(futures):
+                    batch, vectors, batch_tokens = future.result()
+                    tokens += batch_tokens
+                    for c, v in zip(batch, vectors):
+                        blob = struct.pack("<" + "e" * cfg.dimension, *_norm(v))
+                        conn.execute("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?,?,?,?,?)", (c.chunk_id, c.doc_path, c.section_heading, c.chunk_kind, c.text_hash, c.char_len, blob, c.updated_at_ts))
+                        embedded += 1
+                    conn.commit()
+            removed = len(old_ids - wanted)
+            conn.execute("DELETE FROM chunks WHERE chunk_id NOT IN (%s)" % (",".join("?" for _ in wanted) or "''"), tuple(wanted))
+            meta = {**identity, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "doc_count": str(len(rows)), "chunk_count": str(len(chunks))}
+            conn.execute("DELETE FROM vec_meta")
+            conn.executemany("INSERT INTO vec_meta VALUES (?,?)", meta.items())
+            conn.commit()
+        finally:
+            conn.close()
+        os.chmod(vdb, 0o600)
     return {"status":"ok","model":cfg.model,"provider":cfg.provider,"dimension":cfg.dimension,"documents":len(rows),"chunks":len(chunks),"embedded":embedded,"reused":reused,"removed":max(0,int(removed)),"tokens":tokens,"elapsed_ms":round((time.monotonic()-started)*1000,3),"index_path":str(vdb)}
 
 
