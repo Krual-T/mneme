@@ -10,6 +10,7 @@
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-111827?style=flat-square&logo=python&logoColor=A5B4FC">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-Stdio%20%2B%20OAuth%202.0%20HTTP-111827?style=flat-square">
   <img alt="Web Gemini" src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81-CLI%20Agent%20%2B%20Web%20Gemini-312E81?style=flat-square">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-111827?style=flat-square"></a>
 </p>
 
 <br />
