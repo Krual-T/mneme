@@ -29,10 +29,10 @@
   <text x="196" y="136" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700" letter-spacing="1.4">MNEME</text>
   <text x="196" y="164" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18">OKF 0.3 · MCP Server · Dual AGY &amp; Codex Plugin</text>
 
-  <text x="112" y="264" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">Plain Markdown memory</text>
-  <text x="112" y="330" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">your AI agents actually recall.</text>
+  <text x="112" y="264" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.2">Plain Markdown memory for</text>
+  <text x="112" y="330" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.2">CLI agents &amp; Web Gemini.</text>
 
-  <text x="112" y="388" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="25">Files you own in Git. Rebuildable BM25F + graph index. Local stdio &amp; OAuth HTTP.</text>
+  <text x="112" y="388" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="24">Git-diffable vault · Revision-locked hook recall · Zero-dep OAuth 2.0 HTTP MCP.</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="600">
     <rect x="112" y="434" width="206" height="46" rx="23" fill="#F59E0B" fill-opacity="0.15" stroke="#F59E0B" stroke-opacity="0.45"/>

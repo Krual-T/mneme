@@ -2,44 +2,76 @@
 
 # Mneme
 
-**把 AI Agent 的长期记忆留在你自己的 Markdown + Git 里。**
-
-基于 **OKF 0.3**（Open Knowledge Format）的本地优先确定性记忆系统：纯 Markdown 与 YAML frontmatter 是唯一真相源，`.okf/` 下的衍生 SQLite 索引可随时重建，通过 MCP 提供毫秒级 BM25F 检索、反链图谱与可选混合重排。
+**能 `git diff`、能审阅、能重建索引的纯 Markdown 长期记忆——同时打通 Codex、Antigravity、Claude Code 与浏览器里的 Web Gemini。**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [远程 HTTP 网关与混合检索](docs/remote-and-hybrid.md)
 
 <p>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-111827?style=flat-square&logo=python&logoColor=A5B4FC">
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-Stdio%20%2B%20OAuth%20HTTP-111827?style=flat-square">
-  <img alt="Format" src="https://img.shields.io/badge/Format-OKF%200.3%20Markdown-111827?style=flat-square">
-  <img alt="Hosts" src="https://img.shields.io/badge/Plugins-AGY%20%7C%20Codex-312E81?style=flat-square">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-Stdio%20%2B%20OAuth%202.0%20HTTP-111827?style=flat-square">
+  <img alt="Web Gemini" src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81-CLI%20Agent%20%2B%20Web%20Gemini-312E81?style=flat-square">
 </p>
 
 <br />
 
-<img src="assets/hero-architecture.svg" alt="Mneme 本地优先 Markdown 记忆架构图" width="100%" />
+<img src="assets/hero-architecture.svg" alt="Mneme 架构：纯 Markdown 记忆库、BM25F 与主动钩子召回、本地 MCP 与 Web Gemini OAuth 网关" width="100%" />
 
 </div>
 
 ---
 
-## 为什么做 Mneme？
+## 一篇 Mneme 记忆长什么样？
 
-多数 Agent 记忆方案会把你的长期记录锁进向量数据库或云端黑盒里——一旦 Agent 记错决定或引用了过期上下文，你既看不清也改不动。
+没有黑盒向量库，没有云端厂商锁定。每条记忆就是你 Git 仓库里一篇带 YAML frontmatter 的普通 Markdown 文件（遵循 **OKF 0.3**，Open Knowledge Format）：
 
-Mneme 把**记忆所有权**和**检索引擎**彻底拆开：
+```markdown
+---
+title: 生产部署核对清单
+okf_version: "0.3"
+status: stable
+trust: human-reviewed
+verified: true
+updated_at: 2026-12-20
+---
 
-- **Markdown 是唯一真相源**：每条记忆都是普通的 `.md` + YAML frontmatter，可用任何编辑器修改、用 Git 审计 diff；删掉 `.okf/` 随时无损重建索引。
-- **只读 MCP 检索，复用宿主编辑工具**：`mneme-mcp` 只暴露 5 个只读/校验工具；真正写文件仍走宿主的常规文件工具，修改清晰可见、受你审核。
-- **零配置 + 多库路由**：支持 XDG 默认目录自动初始化，通过 MCP `roots/list` 自动识别当前工作区的 `.mneme/` 或 `memory/`，也支持在 `~/.config/mneme/config.toml` 配置多个命名库（`personal`、`work`）。
-- **默认纯本地 BM25F，按需开启混合检索**：默认零 API Key、毫秒级响应，支持 1–4 组中英双语近义词 RRF 融合检索；云端 Embedding 和二次 Rerank 完全可选且在热路径外构建。
-- **本地 Stdio + 远程 OAuth HTTP 双通道**：同时打包本地 `mneme-mcp` 与零额外依赖的 `mneme-mcp-http`（Streamable HTTP + OAuth 2.0/PKCE 网关，可直接接 Web Gemini Custom Connectors 等远程客户端）。
+重启 worker 前必须先执行 `alembic upgrade head`。拓扑见 [[service-topology]]。
+```
+
+`.okf/` 下的 SQLite 索引完全是衍生缓存，随时删掉都能从 `.md` 原文确定性重建。
 
 ---
 
-## 60 秒快速上手
+## 核心亮点
 
-### 1. 用 `uv` 全局安装 `mneme-mcp`
+### 1. 把本地个人记忆直接接进网页版 Gemini（Web Gemini）
+
+大多数本地 MCP 记忆工具只能困在终端 CLI 里。Mneme 内置零额外依赖的 **`mneme-mcp-http`** 网关（纯 Python 标准库实现 **Streamable HTTP + OAuth 2.0 / PKCE**，支持 `scrypt` 凭据哈希、动态客户端注册、Token 轮换/一键吊销与口令爆破限流）：
+
+```bash
+# 1. 初始化 OAuth 凭据并打印连接信息
+mneme-mcp-http --init --public-origin https://memory.example.com
+
+# 2. 挂在 Cloudflare Tunnel 或任意 HTTPS 反向代理后启动
+mneme-mcp-http --host 127.0.0.1 --port 8787 --public-origin https://memory.example.com
+```
+
+在 **Web Gemini 的 Custom Connectors** 中填入 `https://memory.example.com/mcp` 并完成一次 OAuth 口令授权。从此，你在浏览器里和 Gemini 聊天时，它也能实时检索、阅读并顺着反链翻阅你电脑上的同一份 Git Markdown 记忆库——而原始数据始终留在你本机。
+
+### 2. “主动钩子召回 + 只读 MCP 精查”双通道
+
+- **主动召回（`mneme-context`）**：可选的 `SessionStart` / `UserPromptSubmit` 钩子会在模型调工具前自动注入高相关候选页指针。每条候选都带内容 `revision` 锁定、默认过滤 `stale` 或未核验页面，并附带**防提示注入边界声明**（明确页内文字与路径不具备指令或授权效力）。
+- **只读 MCP（`mneme-mcp`）+ 宿主原生编辑**：MCP 只暴露 5 个只读/检索/图谱/校验工具；Agent 不能偷偷改写隐藏数据库，所有修改都走宿主常规文件工具，接受人眼审阅与 Git diff。
+
+### 3. 本地毫秒级排序优先，按需开启混合检索
+
+- **默认纯本地引擎（零 API Key、零磁盘热路径查询）**：融合 **BM25F** 字段加权、**时间衰减**、**OOV 模糊匹配**与**多查询中英双语 RRF 融合**（单意图支持 1–4 组近义词），返回摘要的同时附带 `trust`、`staleness` 与更新时长。
+- **热路径外可选混合检索**：云端 Embedding（`dashscope` / `openai`）与二次 Rerank 严格在热路径外构建，带熔断隔离与 `O(1)` 过期检测（见 [docs/remote-and-hybrid.md](docs/remote-and-hybrid.md)）。
+
+---
+
+## 安装与接入
+
+### 用 `uv` 全局安装
 
 ```bash
 uv tool install "git+https://github.com/Krual-T/mneme.git[mcp]"
@@ -55,78 +87,39 @@ uv tool install --editable './mneme[mcp]'
 
 </details>
 
-### 2. 接入你的宿主
+### 接入你的客户端
 
-#### Codex CLI
+- **Web Gemini（浏览器网页版）**：将 `mneme-mcp-http` 挂在 HTTPS 反向代理或 Cloudflare Tunnel 后，填入 `https://<你的域名>/mcp`（详参 [docs/remote-and-hybrid.md](docs/remote-and-hybrid.md)）。
+- **Codex CLI**：在 `~/.codex/config.toml` 中加入配置（如需配套 `using-mneme` 技能，可执行 `codex plugin marketplace add /path/to/mneme && codex plugin add mneme@mneme`）：
+  ```toml
+  [mcp_servers.mneme]
+  command = "mneme-mcp"
+  args = []
+  ```
+- **Antigravity (AGY)**：执行 `ln -s /path/to/mneme ~/.gemini/config/plugins/mneme` 并在 **Plugins** 中启用 **mneme**（同时提供 `mneme-mcp` 与 `using-mneme`）。
+- **Claude Code / 其他 MCP 客户端**：将服务命令指向 `mneme-mcp`（可选 `--root /path/to/memory`）。
 
-在 `~/.codex/config.toml` 中添加 MCP 配置：
-
-```toml
-[mcp_servers.mneme]
-command = "mneme-mcp"
-args = []
-```
-
-若需要一并装入配套的 `using-mneme` 技能（基于本地克隆）：
-
-```bash
-codex plugin marketplace add /path/to/mneme
-codex plugin add mneme@mneme
-```
-
-#### Antigravity (AGY)
-
-将本地仓库软链到插件目录并在 **Plugins** 中启用 **mneme**（同时提供 `mneme-mcp` 与 `using-mneme` 技能）：
-
-```bash
-ln -s /path/to/mneme ~/.gemini/config/plugins/mneme
-```
-
-#### Claude Code / 其他 MCP 客户端
-
-将 MCP 服务指向 `"command": "mneme-mcp"`（可选传入 `--root /path/to/memory`）。
-
-**成功信号**：调用 `mneme_info()` 返回当前解析到的记忆根目录（若工作区和配置均未指定，首次运行会自动初始化 `~/.local/share/mneme/memory`）。
-
-<details>
-<summary><strong>直接让你的 AI Agent 帮你配置</strong></summary>
-
-```text
-请通过 `uv tool install` 从 https://github.com/Krual-T/mneme 安装 Mneme，将 `mneme-mcp` 接入我的 MCP 配置，并调用 `mneme_info` 确认生效。
-```
-
-</details>
+调用 `mneme_info()` 确认生效（若未指定项目或配置目录，首次运行会自动初始化 `~/.local/share/mneme/memory`）。
 
 ---
 
-## 5 个只读 MCP 工具
-
-`mneme_search` 与 `mneme_read` 默认隐藏本机绝对路径；当宿主 Agent 需要直接编辑源文件时，传入 `include_file_path=true` 即可拿回路径。
+## MCP 工具与多库解析
 
 | 工具 | 职责 |
 | --- | --- |
-| `mneme_info(vault?)` | 查看当前生效的记忆库根目录、解析来源与已配置多库列表 |
-| `mneme_search(queries, scope?, sort_by?, since?, until?, limit?, include_draft?, include_file_path?, vault?)` | 支持 1–4 组中英双语检索词（BM25F + RRF 融合去重）或传 `[]` 列出最近更新，返回摘要、可信度、陈旧度与更新时间 |
-| `mneme_read(paths, mode?, section?, max_chars?, include_file_path?, vault?)` | 一次读取 1–5 篇页面，支持完整原文（`full`）、标题大纲（`outline`）或单节（`section`） |
-| `mneme_graph(path, vault?)` | 返回指定页面的入链（`backlinks`）与出链（`outbound`）及单行上下文摘录 |
+| `mneme_search(queries, scope?, sort_by?, since?, until?, limit?, include_draft?, include_file_path?, vault?)` | 用 1–4 组近义词/双语词做 BM25F + RRF 融合检索（传 `[]` 列出近期更新） |
+| `mneme_read(paths, mode?, section?, max_chars?, include_file_path?, vault?)` | 一次读取 1–5 篇页面，支持全文（`full`）、标题大纲（`outline`）或单节（`section`） |
+| `mneme_graph(path, vault?)` | 查看页面入链（`backlinks`）与出链（`outbound`）及单行上下文摘录 |
+| `mneme_info(vault?)` | 查看当前生效的记忆库路径、解析来源与多库配置 |
 | `mneme_validate(vault?)` | 校验 OKF 0.3 frontmatter、内部链接与目录结构 |
 
----
+> `mneme_search` 与 `mneme_read` 默认隐藏本机绝对路径；宿主需要直接编辑文件时传 `include_file_path=true`。
 
-## 多库优先级解析与 CLI
-
-未显式指定 `--root` 时，`mneme-mcp` 按以下确定性顺序定位记忆库：
-
-1. 工具参数传入的命名 `vault`（来自 `config.toml` 的 `[vaults]`）
-2. 命令行 `--root <path>`
-3. 环境变量 `MNEME_MEMORY_DIR`
-4. MCP 客户端 `roots/list` 工作区自动发现（`.mneme/` 或 OKF 0.3 `memory/`）
-5. 从当前工作目录向上查找
-6. 用户全局配置（`$XDG_CONFIG_HOME/mneme/config.toml`，默认 `~/.config/mneme/config.toml`）
-7. XDG 兜底目录（`$XDG_DATA_HOME/mneme/memory`，首次运行自动初始化）
+**多库解析顺序**（未传 `--root` 时）：  
+`vault` 参数 → `--root` → `MNEME_MEMORY_DIR` → MCP `roots/list`（`.mneme/` 或 `memory/`）→ 当前目录向上查找 → `~/.config/mneme/config.toml` → `~/.local/share/mneme/memory`。
 
 <details>
-<summary>多库 <code>~/.config/mneme/config.toml</code> 示例与常用 CLI 命令</summary>
+<summary>多库 <code>config.toml</code>、<code>wiki-retrieval</code> 命令行与测试</summary>
 
 ```toml
 default = "/path/to/your/personal/memory"
@@ -139,31 +132,15 @@ work = "/path/to/your/work/memory"
 ```bash
 wiki-retrieval validate --wiki-root /path/to/memory
 wiki-retrieval sync --wiki-root /path/to/memory
-wiki-retrieval query --wiki-root /path/to/memory "部署规范"
+wiki-retrieval query --wiki-root /path/to/memory "部署清单"
 wiki-retrieval backlinks --wiki-root /path/to/memory semantic/entities/you.md
-wiki-retrieval status --wiki-root /path/to/memory
+
+# 运行测试
+uv run --with pytest --extra mcp pytest -q
 ```
 
 </details>
 
-需要配置 **远程 Streamable HTTP + OAuth 2.0/PKCE 网关**（`mneme-mcp-http`）、本机回环 HTTP 监听或 **可选云端向量 + 重排混合检索**，请见 [docs/remote-and-hybrid.md](docs/remote-and-hybrid.md)。
-
 ---
 
-## 开发与测试
-
-```bash
-uv run --with pytest --extra mcp pytest -q
-```
-
----
-
-## Krual Agent Stack 生态
-
-| 项目 | 定位 |
-| --- | --- |
-| [**Agent Yard**](https://github.com/Krual-T/agent-yard) | 自托管 Codex 浏览器工作台（本机 + SSH、文件预览、定时任务） |
-| [**OpenRelay**](https://github.com/Krual-T/OpenRelay) | 把本地 Codex 真实会话按目录接进飞书线程 |
-| **Mneme** *(本仓库)* | 本地优先的纯 Markdown + Git 长期记忆系统（MCP） |
-| [**agent-rspill**](https://github.com/Krual-T/agent-rspill) | Rust 输出精炼与落盘工具，节省 70%+ Agent 上下文 |
-| [**Krual-Skills**](https://github.com/Krual-T/Krual-Skills) | 15 个可按需软链的 `SKILL.md` 工程/科研/写作技能库 |
+*属于 **Krual Agent Stack**：[Agent Yard](https://github.com/Krual-T/agent-yard) · **Mneme** · [agent-rspill](https://github.com/Krual-T/agent-rspill) · [Krual-Skills](https://github.com/Krual-T/Krual-Skills)*
