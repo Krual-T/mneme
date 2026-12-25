@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="480" viewBox="0 0 1200 480" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1020"/>
+      <stop offset="100%" stop-color="#131629"/>
+    </linearGradient>
+    <radialGradient id="indigoGlow" cx="0.5" cy="0.15" r="0.6">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Outer studio frame -->
+  <rect width="1200" height="480" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="480" rx="20" fill="url(#indigoGlow)"/>
+  <rect x="1" y="1" width="1198" height="478" rx="19" stroke="#334155" stroke-opacity="0.6"/>
+
+  <!-- Header -->
+  <rect x="36" y="28" width="38" height="38" rx="10" fill="#6366F1" fill-opacity="0.18" stroke="#818CF8" stroke-opacity="0.5"/>
+  <circle cx="49" cy="43" r="4" fill="#A5B4FC"/>
+  <circle cx="61" cy="43" r="4" fill="#F59E0B"/>
+  <circle cx="55" cy="54" r="4" fill="#C4B5FD"/>
+  <path d="M52 45l2 6M59 45l-2 6M53 43h4" stroke="#818CF8" stroke-width="1.5"/>
+
+  <text x="86" y="47" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.3">Mneme</text>
+  <text x="86" y="65" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5">Local-first Markdown + Git long-term memory for AI coding agents</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">
+    <rect x="850" y="34" width="84" height="28" rx="14" fill="#1E293B" stroke="#6366F1" stroke-opacity="0.5"/>
+    <text x="892" y="52" text-anchor="middle" fill="#A5B4FC">OKF 0.3</text>
+    <rect x="944" y="34" width="110" height="28" rx="14" fill="#1E293B" stroke="#334155"/>
+    <text x="999" y="52" text-anchor="middle" fill="#CBD5E1">Stdio MCP</text>
+    <rect x="1064" y="34" width="100" height="28" rx="14" fill="#1E293B" stroke="#334155"/>
+    <text x="1114" y="52" text-anchor="middle" fill="#CBD5E1">HTTP OAuth</text>
+  </g>
+
+  <!-- COLUMN 1: SOURCE OF TRUTH -->
+  <rect x="36" y="96" width="332" height="286" rx="14" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.45"/>
+  <text x="58" y="124" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">1. SOURCE OF TRUTH (YOU OWN IT)</text>
+  <text x="58" y="148" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="700">Plain Markdown + YAML</text>
+
+  <rect x="58" y="164" width="288" height="148" rx="10" fill="#1E293B" fill-opacity="0.65" stroke="#334155"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">
+    <text x="74" y="188" fill="#FBBF24">memory/</text>
+    <text x="74" y="210" fill="#E2E8F0">├── index.md</text>
+    <text x="74" y="232" fill="#CBD5E1">├── semantic/   <tspan fill="#64748B"># durable facts</tspan></text>
+    <text x="74" y="254" fill="#CBD5E1">├── episodic/   <tspan fill="#64748B"># dated logs</tspan></text>
+    <text x="74" y="276" fill="#94A3B8">├── archive/    <tspan fill="#64748B"># cold history</tspan></text>
+    <text x="74" y="298" fill="#64748B">└── .okf/       # rebuildable</text>
+  </g>
+
+  <text x="58" y="340" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5">• Diffable in Git, editable in any editor</text>
+  <text x="58" y="362" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5">• Zero proprietary DB or cloud lock-in</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M376 239h34m-6-6l7 6-7 6" stroke="#818CF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- COLUMN 2: RETRIEVAL ENGINE -->
+  <rect x="418" y="96" width="356" height="286" rx="14" fill="#0F172A" stroke="#6366F1" stroke-opacity="0.55"/>
+  <text x="440" y="124" fill="#A5B4FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">2. DETERMINISTIC ENGINE (.okf/)</text>
+  <text x="440" y="148" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="700">Rebuildable SQLite Index</text>
+
+  <!-- Sub-boxes inside Column 2 -->
+  <rect x="440" y="166" width="312" height="54" rx="10" fill="#1E293B" fill-opacity="0.7" stroke="#4F46E5" stroke-opacity="0.4"/>
+  <text x="456" y="189" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600">BM25F + Multi-Query RRF</text>
+  <text x="456" y="208" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">1–4 bilingual phrasings fused &amp; deduplicated</text>
+
+  <rect x="440" y="232" width="312" height="54" rx="10" fill="#1E293B" fill-opacity="0.7" stroke="#334155"/>
+  <text x="456" y="255" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600">Backlink &amp; Outbound Graph</text>
+  <text x="456" y="274" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">Inspect references, freshness &amp; trust metadata</text>
+
+  <rect x="440" y="298" width="312" height="62" rx="10" fill="#1E293B" fill-opacity="0.45" stroke="#334155" stroke-dasharray="4 3"/>
+  <text x="456" y="321" fill="#C4B5FD" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13" font-weight="600">Optional Hybrid Vectors + Rerank</text>
+  <text x="456" y="341" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5">Off-hot-path embeddings (DashScope / OpenAI)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M782 239h34m-6-6l7 6-7 6" stroke="#818CF8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- COLUMN 3: MCP TOOLS & CLIENTS -->
+  <rect x="824" y="96" width="340" height="286" rx="14" fill="#0F172A" stroke="#34D399" stroke-opacity="0.45"/>
+  <text x="846" y="124" fill="#6EE7B7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8">3. READ-ONLY MCP &amp; HOSTS</text>
+  <text x="846" y="148" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="700">5 Focused Tools</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">
+    <rect x="846" y="166" width="142" height="30" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="917" y="185" text-anchor="middle" fill="#6EE7B7">mneme_search</text>
+    <rect x="1000" y="166" width="142" height="30" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="1071" y="185" text-anchor="middle" fill="#6EE7B7">mneme_read</text>
+
+    <rect x="846" y="204" width="142" height="30" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="917" y="223" text-anchor="middle" fill="#A5B4FC">mneme_graph</text>
+    <rect x="1000" y="204" width="142" height="30" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="1071" y="223" text-anchor="middle" fill="#A5B4FC">mneme_info</text>
+
+    <rect x="846" y="242" width="296" height="30" rx="8" fill="#1E293B" stroke="#334155"/>
+    <text x="994" y="261" text-anchor="middle" fill="#CBD5E1">mneme_validate  ·  schema &amp; link lint</text>
+  </g>
+
+  <line x1="846" y1="292" x2="1142" y2="292" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="846" y="314" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" font-weight="600">WORKS ACROSS HOSTS</text>
+  <text x="846" y="338" fill="#E2E8F0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13">Antigravity (AGY) · Codex · Claude Code</text>
+  <text x="846" y="360" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12.5">Remote Web Gemini via Streamable HTTP + OAuth</text>
+
+  <!-- Bottom ribbon -->
+  <rect x="36" y="404" width="1128" height="48" rx="12" fill="#1E293B" fill-opacity="0.6" stroke="#334155" stroke-opacity="0.7"/>
+  <text x="600" y="433" text-anchor="middle" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5">
+    <tspan fill="#FBBF24" font-weight="600">Zero-config multi-vault resolution</tspan>
+    <tspan fill="#64748B">   ·   </tspan>
+    <tspan fill="#A5B4FC" font-weight="600">Reads stay read-only; edits use your host's file tools</tspan>
+    <tspan fill="#64748B">   ·   </tspan>
+    <tspan fill="#6EE7B7" font-weight="600">Delete .okf/ anytime without losing memory</tspan>
+  </text>
+</svg>

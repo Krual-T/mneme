@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#090D1A"/>
+      <stop offset="100%" stop-color="#14162B"/>
+    </linearGradient>
+    <radialGradient id="g1" cx="0.82" cy="0.2" r="0.55">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="0.16" cy="0.85" r="0.45">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#g1)"/>
+  <rect width="1280" height="640" fill="url(#g2)"/>
+
+  <rect x="64" y="56" width="1152" height="528" rx="28" fill="#0F172A" fill-opacity="0.72" stroke="#334155" stroke-opacity="0.65"/>
+
+  <rect x="112" y="108" width="64" height="64" rx="16" fill="#6366F1" fill-opacity="0.18" stroke="#818CF8" stroke-opacity="0.55"/>
+  <circle cx="134" cy="133" r="6" fill="#A5B4FC"/>
+  <circle cx="154" cy="133" r="6" fill="#FBBF24"/>
+  <circle cx="144" cy="151" r="6" fill="#C4B5FD"/>
+  <path d="M138 137l4 9M150 137l-4 9M140 133h8" stroke="#818CF8" stroke-width="2.2"/>
+
+  <text x="196" y="136" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700" letter-spacing="1.4">MNEME</text>
+  <text x="196" y="164" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="18">OKF 0.3 · MCP Server · Dual AGY &amp; Codex Plugin</text>
+
+  <text x="112" y="264" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">Plain Markdown memory</text>
+  <text x="112" y="330" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">your AI agents actually recall.</text>
+
+  <text x="112" y="388" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="25">Files you own in Git. Rebuildable BM25F + graph index. Local stdio &amp; OAuth HTTP.</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" font-weight="600">
+    <rect x="112" y="434" width="206" height="46" rx="23" fill="#F59E0B" fill-opacity="0.15" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <text x="215" y="462" text-anchor="middle" fill="#FCD34D">Zero DB Lock-in</text>
+
+    <rect x="334" y="434" width="246" height="46" rx="23" fill="#6366F1" fill-opacity="0.18" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="457" y="462" text-anchor="middle" fill="#C7D2FE">BM25F + RRF + Graph</text>
+
+    <rect x="596" y="434" width="216" height="46" rx="23" fill="#1E293B" stroke="#475569"/>
+    <text x="704" y="462" text-anchor="middle" fill="#E2E8F0">Multi-Vault XDG</text>
+
+    <rect x="828" y="434" width="206" height="46" rx="23" fill="#1E293B" stroke="#475569"/>
+    <text x="931" y="462" text-anchor="middle" fill="#E2E8F0">Optional Hybrid</text>
+  </g>
+
+  <text x="112" y="544" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="20">github.com/Krual-T/mneme</text>
+</svg>
